@@ -44,10 +44,10 @@ export interface DifficultyProfile {
 }
 
 export const AI_DIFFICULTY_PROFILES: Record<AIDifficulty, DifficultyProfile> = {
-  rookie: { detectRange: 85, spreadMult: 2.3, fireDelayMin: 0.28, fireDelayMax: 0.55, burstLen: 2, leadFactor: 0.15, reactionTime: 0.75, fragChance: 0.05 },
-  standard: { detectRange: 130, spreadMult: 1.45, fireDelayMin: 0.16, fireDelayMax: 0.34, burstLen: 4, leadFactor: 0.45, reactionTime: 0.42, fragChance: 0.14 },
-  veteran: { detectRange: 175, spreadMult: 0.95, fireDelayMin: 0.11, fireDelayMax: 0.22, burstLen: 5, leadFactor: 0.75, reactionTime: 0.24, fragChance: 0.25 },
-  nightmare: { detectRange: 220, spreadMult: 0.58, fireDelayMin: 0.08, fireDelayMax: 0.16, burstLen: 6, leadFactor: 0.95, reactionTime: 0.14, fragChance: 0.35 }
+  rookie: { detectRange: 65, spreadMult: 2.3, fireDelayMin: 0.28, fireDelayMax: 0.55, burstLen: 2, leadFactor: 0.15, reactionTime: 0.90, fragChance: 0.05 },
+  standard: { detectRange: 105, spreadMult: 1.45, fireDelayMin: 0.16, fireDelayMax: 0.34, burstLen: 4, leadFactor: 0.45, reactionTime: 0.58, fragChance: 0.14 },
+  veteran: { detectRange: 145, spreadMult: 0.95, fireDelayMin: 0.11, fireDelayMax: 0.22, burstLen: 5, leadFactor: 0.75, reactionTime: 0.35, fragChance: 0.25 },
+  nightmare: { detectRange: 185, spreadMult: 0.58, fireDelayMin: 0.08, fireDelayMax: 0.16, burstLen: 6, leadFactor: 0.95, reactionTime: 0.20, fragChance: 0.35 }
 };
 
 const SCOPE_RANK: Record<ScopeId, number> = { iron: 0, reddot: 1, scope2x: 2, scope4x: 3, scope6x: 4, scope8x: 5 };
@@ -61,7 +61,7 @@ const WEAPON_SCORE: Record<string, number> = {
 export interface AIAgent extends CombatantHitboxInfo {
   hp: number;
   maxHp: number;
-  weaponId: string;
+  weaponId: string | null;
   secondaryWeaponId: string | null;
   attachments: WeaponAttachments;
   spareScopes: ScopeId[];
@@ -87,6 +87,7 @@ export interface AIAgent extends CombatantHitboxInfo {
   strafeDir: number;
   strafeTimer: number;
   perceptionTimer: number;
+  alertTimer: number;
   healTimer: number;
   medCount: number;
   fragCount: number;
@@ -126,13 +127,14 @@ export function decideNextAIState(params: {
   outsideSafe: boolean;
   outsideBlue: boolean;
   hasVisibleTarget: boolean;
+  hasWeapon?: boolean;
 }): AIState {
   if (params.inPlane) return 'IN_PLANE';
   if (params.isFreefalling) return 'FREEFALL';
   if (params.isParachuting) return 'PARACHUTE';
   if (params.outsideBlue) return 'ROTATE_ZONE';
   if (params.hp < 52 && params.medCount > 0 && !params.hasVisibleTarget) return 'HEAL';
-  if (params.hasVisibleTarget) return 'COMBAT';
+  if (params.hasVisibleTarget && params.hasWeapon !== false) return 'COMBAT';
   if (params.outsideSafe) return 'ROTATE_ZONE';
   return 'LOOT';
 }
@@ -162,12 +164,44 @@ export class AISystem {
   }
 
   private getEffectiveMagSize(a: AIAgent): number {
+    if (!a.weaponId || !WEAPONS[a.weaponId]) return 0;
     const spec = WEAPONS[a.weaponId];
     return Math.max(1, Math.round(spec.magSize * MAGS[a.attachments.mag].magMult));
   }
 
-  private getWeaponScore(weaponId: string): number {
+  private getWeaponScore(weaponId: string | null): number {
+    if (!weaponId) return 0;
     return WEAPON_SCORE[weaponId] ?? (WEAPONS[weaponId]?.isAirdropOnly ? 90 : 50);
+  }
+
+  public hasLineOfSight(from: Vec3, to: Vec3): boolean {
+    const vx = to.x - from.x;
+    const vy = to.y - from.y;
+    const vz = to.z - from.z;
+    const dist3D = Math.hypot(vx, vy, vz);
+    if (dist3D <= 0.25) return true;
+    if (this.throwables.isBlockedBySmoke(from, to)) return false;
+    const hit = this.collision.raycast(from, { x: vx, y: vy, z: vz }, Math.max(0.05, dist3D - 0.08));
+    return !hit.hit;
+  }
+
+  public alertAgent(agent: AIAgent, sourcePos: Vec3, duration = 5.5): void {
+    if (!agent.alive || agent.inPlane || agent.state === 'FREEFALL' || agent.isParachuting) return;
+    agent.alertTimer = Math.max(agent.alertTimer, duration);
+    agent.lastKnownTargetPos = { ...sourcePos };
+    if (!agent.targetId) {
+      const dx = sourcePos.x - agent.position.x;
+      const dz = sourcePos.z - agent.position.z;
+      if (Math.hypot(dx, dz) > 0.5) agent.yaw = Math.atan2(-dx, -dz);
+    }
+  }
+
+  public notifyGunshot(pos: Vec3, radius: number, shooterId?: string): void {
+    for (const a of this.agents) {
+      if (!a.alive || a.id === shooterId || a.inPlane || a.state === 'FREEFALL' || a.isParachuting) continue;
+      const d = Math.hypot(a.position.x - pos.x, a.position.z - pos.z);
+      if (d <= radius) this.alertAgent(a, pos, 4.5);
+    }
   }
 
   public spawnAll(
@@ -178,7 +212,6 @@ export class AISystem {
   ): void {
     this.difficulty = difficulty;
     this.agents = [];
-    const starterPool = ['ump45', 'vector', 's12k', 'm416', 'akm', 'sks', 'mini14', 'kar98k'];
     const chuteColors = ['#f8fafc', '#fbbf24', '#38bdf8', '#fb7185', '#4ade80', '#c084fc'];
     const pois = this.collision.terrain.config.pois;
 
@@ -189,45 +222,58 @@ export class AISystem {
     const planeY = planePath?.y ?? 155;
     const pathDx = ex0 - sx0;
     const pathDz = ez0 - sz0;
-    const pathLen = Math.hypot(pathDx, pathDz) || 1;
+    const pathLenSq = pathDx * pathDx + pathDz * pathDz || 1;
+    const pathLen = Math.sqrt(pathLenSq);
     const perpX = -pathDz / pathLen;
     const perpZ = pathDx / pathLen;
 
-    for (let i = 0; i < count; i++) {
-      const jumpProgress = 0.08 + (i / Math.max(1, count)) * 0.78 + (Math.random() - 0.5) * 0.04;
-      const clampedProg = Math.max(0.06, Math.min(0.88, jumpProgress));
-      const dropX = sx0 + pathDx * clampedProg;
-      const dropZ = sz0 + pathDz * clampedProg;
-      const side = i % 2 === 0 ? 1 : -1;
-      const latDist = 160 + Math.random() * Math.min(620, halfSize * 0.45);
-      let tgtX = Math.max(-halfSize + 100, Math.min(halfSize - 100, dropX + perpX * side * latDist));
-      let tgtZ = Math.max(-halfSize + 100, Math.min(halfSize - 100, dropZ + perpZ * side * latDist));
+    // Shuffle POIs for balanced round-robin coverage across the entire map
+    const shuffledPois = [...pois];
+    for (let i = shuffledPois.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [shuffledPois[i], shuffledPois[j]] = [shuffledPois[j], shuffledPois[i]];
+    }
+    const poiSlotCount = new Map<string, number>();
 
-      // Aim landing target near a real POI so AI immediately parachute into towns to scavenge!
-      if (pois.length > 0 && Math.random() < 0.82) {
-        let bestPoi = pois[i % pois.length];
-        let bestD = Infinity;
-        for (const p of pois) {
-          const d = Math.hypot(p.x - dropX, p.z - dropZ);
-          if (d < bestD + Math.random() * 480) {
-            bestD = d;
-            bestPoi = p;
+    for (let i = 0; i < count; i++) {
+      let tgtX = 0;
+      let tgtZ = 0;
+
+      // Disperse ~80% evenly across ALL POIs in staggered angular sectors, ~20% across rural field areas
+      if (shuffledPois.length > 0 && i % 5 !== 4) {
+        const poi = shuffledPois[i % shuffledPois.length];
+        const slotIdx = poiSlotCount.get(poi.name) ?? 0;
+        poiSlotCount.set(poi.name, slotIdx + 1);
+        const expectedPerPoi = Math.max(1, Math.ceil((count * 0.8) / shuffledPois.length));
+        const baseAngle = (slotIdx / expectedPerPoi) * Math.PI * 2 + (poi.x * 0.013 + poi.z * 0.017);
+        const aAng = baseAngle + (Math.random() - 0.5) * 0.65;
+        const aRad = poi.radius * (0.35 + Math.random() * 0.60);
+        tgtX = Math.max(-halfSize + 100, Math.min(halfSize - 100, poi.x + Math.cos(aAng) * aRad));
+        tgtZ = Math.max(-halfSize + 100, Math.min(halfSize - 100, poi.z + Math.sin(aAng) * aRad));
+      } else {
+        let placed = false;
+        for (let tries = 0; tries < 18; tries++) {
+          const rx = (Math.random() * 2 - 1) * Math.max(120, halfSize - 180);
+          const rz = (Math.random() * 2 - 1) * Math.max(120, halfSize - 180);
+          if (!this.collision.terrain.isInWater(rx, rz)) {
+            tgtX = rx;
+            tgtZ = rz;
+            placed = true;
+            break;
           }
         }
-        const aAng = Math.random() * Math.PI * 2;
-        const aRad = Math.random() * bestPoi.radius * 0.65;
-        tgtX = Math.max(-halfSize + 80, Math.min(halfSize - 80, bestPoi.x + Math.cos(aAng) * aRad));
-        tgtZ = Math.max(-halfSize + 80, Math.min(halfSize - 80, bestPoi.z + Math.sin(aAng) * aRad));
+        if (!placed) {
+          const fallbackProg = 0.08 + (i / Math.max(1, count)) * 0.80;
+          const side = i % 2 === 0 ? 1 : -1;
+          const latDist = 180 + Math.random() * Math.min(720, halfSize * 0.5);
+          tgtX = Math.max(-halfSize + 100, Math.min(halfSize - 100, sx0 + pathDx * fallbackProg + perpX * side * latDist));
+          tgtZ = Math.max(-halfSize + 100, Math.min(halfSize - 100, sz0 + pathDz * fallbackProg + perpZ * side * latDist));
+        }
       }
 
-      const wId = starterPool[i % starterPool.length];
-      const wSpec = WEAPONS[wId];
-      // Realistic light landing loadout: earn high-tier armor, bags, attachments, meds & airdrops by scavenging!
-      const hTier: 0 | 1 = Math.random() < 0.40 ? 1 : 0;
-      const vTier: 0 | 1 = Math.random() < 0.40 ? 1 : 0;
-      const bpTier: 0 | 1 = Math.random() < 0.35 ? 1 : 0;
-      const startScope: ScopeId = Math.random() < 0.22 ? 'reddot' : 'iron';
-      const hasStartFrag = Math.random() < 0.35;
+      // Compute optimal jump point on the flight path by projecting landing target onto the route
+      const proj = ((tgtX - sx0) * pathDx + (tgtZ - sz0) * pathDz) / pathLenSq;
+      const clampedProg = Math.max(0.04, Math.min(0.92, proj + (Math.random() - 0.5) * 0.08));
 
       const agent: AIAgent = {
         id: `ai_${i + 1}`,
@@ -238,28 +284,28 @@ export class AISystem {
         yaw: 0,
         stance: 'stand',
         lean: 0,
-        helmet: { tier: hTier, durability: HELMETS[hTier].maxDurability, maxDurability: HELMETS[hTier].maxDurability },
-        vest: { tier: vTier, durability: VESTS[vTier].maxDurability, maxDurability: VESTS[vTier].maxDurability },
+        helmet: { tier: 0, durability: 0, maxDurability: 0 },
+        vest: { tier: 0, durability: 0, maxDurability: 0 },
         inPlane: true,
         isParachuting: false,
         hp: 100,
         maxHp: 100,
-        weaponId: wId,
+        weaponId: null,
         secondaryWeaponId: null,
-        attachments: { scope: startScope, muzzle: 'none', grip: 'none', mag: 'none' },
+        attachments: { scope: 'iron', muzzle: 'none', grip: 'none', mag: 'none' },
         spareScopes: [],
         spareMuzzles: [],
         spareGrips: [],
         spareMags: [],
-        backpackTier: bpTier,
-        ammo: { [wSpec.ammoType]: wSpec.ammoType === '12G' ? 18 : 45 },
-        meds: { bandage: 2, first_aid: 0, medkit: 0, energy_drink: 0, painkiller: 0 },
-        throwables: { frag: hasStartFrag ? 1 : 0, smoke: 0, flash: 0, molotov: 0 },
+        backpackTier: 0,
+        ammo: {},
+        meds: { bandage: 0, first_aid: 0, medkit: 0, energy_drink: 0, painkiller: 0 },
+        throwables: { frag: 0, smoke: 0, flash: 0, molotov: 0 },
         utilities: { armor_repair: 0, portable_plate: 0 },
         activeChip: 'none',
         passiveChip: 'none',
-        ammoInMag: wSpec.magSize,
-        magSize: wSpec.magSize,
+        ammoInMag: 0,
+        magSize: 0,
         reloadTimer: 0,
         fireTimer: 0.4 + Math.random() * 0.5,
         burstRemaining: 0,
@@ -270,9 +316,10 @@ export class AISystem {
         strafeDir: Math.random() < 0.5 ? -1 : 1,
         strafeTimer: 1.5,
         perceptionTimer: Math.random() * 0.45,
+        alertTimer: 0,
         healTimer: 0,
-        medCount: 2,
-        fragCount: hasStartFrag ? 1 : 0,
+        medCount: 0,
+        fragCount: 0,
         fragCooldown: 10,
         blindTimer: 0,
         reactionTimer: 0,
@@ -286,7 +333,7 @@ export class AISystem {
         velY: 0,
         inVehicleId: null,
         lootTargetId: null,
-        lootSearchTimer: Math.random() * 0.6,
+        lootSearchTimer: Math.random() * 0.3,
         lootedCount: 0,
         lootedAirdrop: false
       };
@@ -355,6 +402,7 @@ export class AISystem {
       case 'weapon': {
         if (!item.weaponId) return 0;
         const sc = this.getWeaponScore(item.weaponId);
+        if (!a.weaponId) return 180 + sc;
         const curSc = this.getWeaponScore(a.weaponId);
         if (WEAPONS[item.weaponId]?.isAirdropOnly) return 115;
         if (sc > curSc + 4) return 70 + (sc - curSc);
@@ -377,7 +425,7 @@ export class AISystem {
         return cur < 2 ? 46 : 0;
       }
       case 'ammo': {
-        if (!item.ammoType) return 0;
+        if (!item.ammoType || !a.weaponId) return 0;
         const primaryAmmo = WEAPONS[a.weaponId].ammoType;
         const cur = a.ammo[item.ammoType] ?? 0;
         const cap = 120 + a.backpackTier * 60;
@@ -448,7 +496,7 @@ export class AISystem {
       case 'muzzle': {
         if (!item.muzzleId) return false;
         const mid = item.muzzleId;
-        const isSniper = WEAPONS[a.weaponId].category === 'SR' || WEAPONS[a.weaponId].category === 'DMR';
+        const isSniper = a.weaponId ? (WEAPONS[a.weaponId].category === 'SR' || WEAPONS[a.weaponId].category === 'DMR') : false;
         const preferSup = isSniper && mid === 'suppressor' && a.attachments.muzzle !== 'suppressor';
         if (a.attachments.muzzle === 'none' || preferSup) {
           if (a.attachments.muzzle !== 'none' && a.spareMuzzles.length < 2) a.spareMuzzles.push(a.attachments.muzzle);
@@ -501,16 +549,17 @@ export class AISystem {
         const wid = item.weaponId;
         const newScore = this.getWeaponScore(wid);
         const curScore = this.getWeaponScore(a.weaponId);
-        if (newScore > curScore) {
+        if (!a.weaponId || newScore > curScore) {
           const oldId = a.weaponId;
           a.weaponId = wid;
-          if (!a.secondaryWeaponId || this.getWeaponScore(oldId) > this.getWeaponScore(a.secondaryWeaponId)) {
+          if (oldId && (!a.secondaryWeaponId || this.getWeaponScore(oldId) > this.getWeaponScore(a.secondaryWeaponId))) {
             a.secondaryWeaponId = oldId;
           }
           a.magSize = this.getEffectiveMagSize(a);
           a.ammoInMag = a.magSize;
           const ammoT = WEAPONS[wid].ammoType;
-          a.ammo[ammoT] = (a.ammo[ammoT] ?? 0) + (WEAPONS[wid].isAirdropOnly ? (WEAPONS[wid].airdropAmmoAmount ?? 30) : 30);
+          const bonusAmmo = WEAPONS[wid].isAirdropOnly ? (WEAPONS[wid].airdropAmmoAmount ?? 30) : (ammoT === '12G' ? 14 : 30);
+          a.ammo[ammoT] = (a.ammo[ammoT] ?? 0) + bonusAmmo;
           a.lootedCount++;
           return true;
         }
@@ -591,7 +640,7 @@ export class AISystem {
   }
 
   public createDeathbox(agent: AIAgent): LootItem {
-    const wSpec = WEAPONS[agent.weaponId];
+    const wSpec = agent.weaponId ? WEAPONS[agent.weaponId] : null;
     // ALWAYS raycast downward so deathboxes NEVER float in midair!
     const downHit = this.collision.raycast(
       { x: agent.position.x, y: agent.position.y + 1.2, z: agent.position.z },
@@ -606,7 +655,9 @@ export class AISystem {
     const contents: LootItem[] = [];
 
     // 1. Equipped Primary & Secondary weapons
-    contents.push(createWeaponLoot(agent.weaponId, pos));
+    if (agent.weaponId && wSpec) {
+      contents.push(createWeaponLoot(agent.weaponId, pos));
+    }
     if (agent.secondaryWeaponId && WEAPONS[agent.secondaryWeaponId]) {
       contents.push(createWeaponLoot(agent.secondaryWeaponId, pos));
     }
@@ -679,9 +730,11 @@ export class AISystem {
     for (const g of agent.spareGrips) pushGrip(g);
     for (const mg of agent.spareMags) pushMag(mg);
 
-    // 4. Real Ammo reserves (guarantee primary caliber has at least loaded mag + reserve)
+    // 4. Real Ammo reserves (if armed, include loaded mag + reserve)
     const ammoEntries = { ...agent.ammo };
-    ammoEntries[wSpec.ammoType] = Math.max(wSpec.ammoType === '12G' ? 12 : 30, (ammoEntries[wSpec.ammoType] ?? 0) + Math.max(0, agent.ammoInMag));
+    if (wSpec) {
+      ammoEntries[wSpec.ammoType] = Math.max(wSpec.ammoType === '12G' ? 12 : 30, (ammoEntries[wSpec.ammoType] ?? 0) + Math.max(0, agent.ammoInMag));
+    }
     for (const [at, amt] of Object.entries(ammoEntries) as [AmmoType, number][]) {
       if (amt > 0) {
         contents.push({
@@ -758,16 +811,17 @@ export class AISystem {
       contents.push({ id: nextLootId('pchp'), kind: 'passiveChip', label: pc.name, position: { ...pos }, color: pc.color, rarity: 'epic', passiveChipId: agent.passiveChip });
     }
 
-    const hasAirdropWpn = wSpec.isAirdropOnly || (agent.secondaryWeaponId ? WEAPONS[agent.secondaryWeaponId]?.isAirdropOnly : false);
+    const hasAirdropWpn = Boolean(wSpec?.isAirdropOnly) || Boolean(agent.secondaryWeaponId && WEAPONS[agent.secondaryWeaponId]?.isAirdropOnly);
     const hasLv3 = agent.helmet.tier === 3 || agent.vest.tier === 3 || agent.backpackTier === 3;
     const rarity: LootItem['rarity'] = hasAirdropWpn ? 'mythic' : hasLv3 ? 'epic' : 'rare';
     const tierSummary = hasLv3 ? ' · 含3级装备' : (agent.helmet.tier === 2 || agent.vest.tier === 2 || agent.backpackTier === 2 ? ' · 含2级装备' : '');
+    const mainLabel = wSpec ? wSpec.shortName : '搜刮物资';
 
     return {
       id: nextLootId('box'),
       kind: 'deathbox',
       label: `${agent.name} 的盒子`,
-      subLabel: `含 ${wSpec.shortName}${tierSummary} (${contents.length}件)`,
+      subLabel: `含 ${mainLabel}${tierSummary} (${contents.length}件)`,
       position: pos,
       color: rarity === 'mythic' ? '#f43f5e' : rarity === 'epic' ? '#c084fc' : '#eab308',
       rarity,
@@ -835,14 +889,15 @@ export class AISystem {
         continue;
       }
 
-      // 2. Freefall skydiving
+      // 2. Freefall skydiving (adaptive glide speed so outer-ring POIs are reachable)
       if (a.state === 'FREEFALL') {
         const dx = a.dropTargetX - a.position.x;
         const dz = a.dropTargetZ - a.position.z;
         const dist = Math.hypot(dx, dz) || 1;
         if (dist > 4) {
-          a.position.x += (dx / dist) * 24 * dt;
-          a.position.z += (dz / dist) * 24 * dt;
+          const hSpd = Math.min(48, Math.max(26, dist * 0.16));
+          a.position.x += (dx / dist) * hSpd * dt;
+          a.position.z += (dz / dist) * hSpd * dt;
           a.yaw = Math.atan2(-dx, -dz);
         }
         a.position.y -= 28 * dt;
@@ -861,8 +916,9 @@ export class AISystem {
         const dz = a.dropTargetZ - a.position.z;
         const dist = Math.hypot(dx, dz) || 1;
         if (dist > 3) {
-          a.position.x += (dx / dist) * 14 * dt;
-          a.position.z += (dz / dist) * 14 * dt;
+          const glideSpd = Math.min(24, Math.max(14, dist * 0.14));
+          a.position.x += (dx / dist) * glideSpd * dt;
+          a.position.z += (dz / dist) * glideSpd * dt;
           a.yaw = Math.atan2(-dx, -dz);
         }
         a.position.y -= 9.5 * dt;
@@ -896,42 +952,83 @@ export class AISystem {
       }
 
       // Timers
+      if (a.alertTimer > 0) a.alertTimer = Math.max(0, a.alertTimer - dt);
       if (a.reloadTimer > 0) {
         a.reloadTimer -= dt;
-        if (a.reloadTimer <= 0) a.ammoInMag = a.magSize;
+        if (a.reloadTimer <= 0 && a.weaponId && WEAPONS[a.weaponId]) {
+          const at = WEAPONS[a.weaponId].ammoType;
+          const avail = a.ammo[at] ?? 0;
+          const need = Math.max(0, a.magSize - a.ammoInMag);
+          const load = Math.min(need, avail);
+          a.ammoInMag += load;
+          a.ammo[at] = Math.max(0, avail - load);
+        }
+      }
+      // Switch to secondary if primary runs dry
+      if (a.weaponId && a.ammoInMag <= 0 && (a.ammo[WEAPONS[a.weaponId].ammoType] ?? 0) <= 0 && a.secondaryWeaponId) {
+        const sec = a.secondaryWeaponId;
+        const secSpec = WEAPONS[sec];
+        if (secSpec && (a.ammo[secSpec.ammoType] ?? 0) > 0) {
+          const old = a.weaponId;
+          a.weaponId = sec;
+          a.secondaryWeaponId = old;
+          a.magSize = this.getEffectiveMagSize(a);
+          const take = Math.min(a.magSize, a.ammo[secSpec.ammoType] ?? 0);
+          a.ammoInMag = take;
+          a.ammo[secSpec.ammoType] = (a.ammo[secSpec.ammoType] ?? 0) - take;
+        }
       }
       if (a.fireTimer > 0) a.fireTimer -= dt;
       if (a.fragCooldown > 0) a.fragCooldown -= dt;
       if (a.lootSearchTimer > 0) a.lootSearchTimer -= dt;
 
-      // Time-sliced perception
+      // Time-sliced perception with strict 3D LOS validation
       a.perceptionTimer -= dt;
       let target: CombatantHitboxInfo | null = null;
       const distToPlayer = Math.hypot(a.position.x - playerInfo.position.x, a.position.z - playerInfo.position.z);
       const shouldScan = a.perceptionTimer <= 0 && (distToPlayer <= 320 || (i + this.tickIdx) % 3 === 0);
+      const eyeA = { x: a.position.x, y: a.position.y + (a.stance === 'crouch' ? 1.05 : 1.50), z: a.position.z };
       if (shouldScan) {
-        a.perceptionTimer = distToPlayer > 320 ? 0.55 + (i % 4) * 0.08 : 0.28 + (i % 5) * 0.05;
+        const prevTargetId = a.targetId;
+        a.perceptionTimer = distToPlayer > 320 ? 0.55 + (i % 4) * 0.08 : 0.25 + (i % 5) * 0.04;
         target = this.findBestVisibleTarget(a, playerInfo, effectiveDetectRange);
         a.targetId = target ? target.id : null;
         if (target) {
-          if (!a.lastKnownTargetPos) a.reactionTimer = prof.reactionTime;
+          if (target.id !== prevTargetId) a.reactionTimer = prof.reactionTime;
           a.lastKnownTargetPos = { ...target.position };
         }
       } else if (a.targetId) {
-        if (a.targetId === playerInfo.id && playerInfo.alive) target = playerInfo;
+        let cached: CombatantHitboxInfo | null = null;
+        if (a.targetId === playerInfo.id && playerInfo.alive) cached = playerInfo;
         else {
           const other = this.agents.find(o => o.id === a.targetId && o.alive);
-          if (other) target = other;
+          if (other) cached = other;
+        }
+        if (cached && !cached.isParachuting && !cached.inPlane) {
+          const cDist = Math.hypot(cached.position.x - a.position.x, cached.position.z - a.position.z);
+          const eyeT = { x: cached.position.x, y: cached.position.y + (cached.stance === 'prone' ? 0.35 : cached.stance === 'crouch' ? 0.95 : 1.38), z: cached.position.z };
+          if (cDist <= effectiveDetectRange * 1.15 && this.hasLineOfSight(eyeA, eyeT)) {
+            target = cached;
+            a.lastKnownTargetPos = { ...cached.position };
+          } else {
+            // Lost sight behind cover/wall/terrain — stop tracking immediately!
+            target = null;
+            a.targetId = null;
+          }
+        } else {
+          a.targetId = null;
         }
       }
 
+      const hasUsableWeapon = a.weaponId !== null && (a.ammoInMag > 0 || (a.ammo[WEAPONS[a.weaponId].ammoType] ?? 0) > 0);
       const nextState = decideNextAIState({
         isParachuting: false,
         hp: a.hp,
         medCount: a.medCount,
         outsideSafe: this.zone.isOutsideSafe(a.position.x, a.position.z),
         outsideBlue: this.zone.isOutsideBlue(a.position.x, a.position.z),
-        hasVisibleTarget: target !== null
+        hasVisibleTarget: target !== null,
+        hasWeapon: hasUsableWeapon
       });
       a.state = nextState;
 
@@ -1044,14 +1141,16 @@ export class AISystem {
             }
           }
           if (!lootTarget && a.lootSearchTimer <= 0) {
-            a.lootSearchTimer = 0.65 + (i % 5) * 0.1;
-            const nearby = lootIndex.queryRadius(a.position.x, a.position.z, 55, true);
+            const unarmed = !a.weaponId;
+            const searchRadius = unarmed ? 95 : 55;
+            a.lootSearchTimer = unarmed ? 0.30 : (0.65 + (i % 5) * 0.1);
+            const nearby = lootIndex.queryRadius(a.position.x, a.position.z, searchRadius, true);
             let bestVal = 0;
             for (const cand of nearby) {
               const sc = this.scoreLootForAI(a, cand);
               if (sc <= 0) continue;
               const d = Math.hypot(cand.position.x - a.position.x, cand.position.z - a.position.z);
-              const maxRange = cand.kind === 'airdrop' ? 160 : cand.kind === 'deathbox' ? 110 : 55;
+              const maxRange = cand.kind === 'airdrop' ? 160 : cand.kind === 'deathbox' ? 110 : searchRadius;
               if (d > maxRange) continue;
               const val = sc - d * 0.65;
               if (val > bestVal) {
@@ -1078,13 +1177,22 @@ export class AISystem {
               if (picked) onRemoveWorldLoot?.(lootTarget);
             }
             a.lootTargetId = null;
-            a.lootSearchTimer = 0.25;
+            a.lootSearchTimer = 0.20;
           } else {
             moveX = dx / dist;
             moveZ = dz / dist;
             a.yaw = Math.atan2(-moveX, -moveZ);
-            moveSpeed = 5.0;
+            moveSpeed = !a.weaponId ? 6.2 : 5.0;
           }
+        } else if (!a.weaponId && target && Math.hypot(target.position.x - a.position.x, target.position.z - a.position.z) < 38) {
+          // Unarmed AI flees away from armed threats while searching for a gun
+          const awayX = a.position.x - target.position.x;
+          const awayZ = a.position.z - target.position.z;
+          const awayD = Math.hypot(awayX, awayZ) || 1;
+          moveX = awayX / awayD;
+          moveZ = awayZ / awayD;
+          a.yaw = Math.atan2(-moveX, -moveZ);
+          moveSpeed = 6.2;
         } else {
           // Wander toward a POI inside the safe zone to keep scavenging buildings!
           const dx = a.waypoint.x - a.position.x;
@@ -1113,7 +1221,7 @@ export class AISystem {
             moveSpeed = 4.6;
           }
         }
-      } else if (a.state === 'COMBAT' && target) {
+      } else if (a.state === 'COMBAT' && target && a.weaponId && WEAPONS[a.weaponId]) {
         const dx = target.position.x - a.position.x;
         const dz = target.position.z - a.position.z;
         const dist = Math.hypot(dx, dz) || 1;
@@ -1153,43 +1261,50 @@ export class AISystem {
           const leadTime = (dist / Math.max(120, wSpec.muzzleVelocity)) * prof.leadFactor;
           const aimX = target.position.x + (target.velocity?.x ?? 0) * leadTime;
           const aimZ = target.position.z + (target.velocity?.z ?? 0) * leadTime;
-          const aimDir = { x: aimX - eyePos.x, y: tgtY - eyePos.y, z: aimZ - eyePos.z };
 
-          const attSpreadFactor = scopeSpec.spreadMult * gripSpec.spreadMult * (0.7 + 0.3 * muzzleSpec.recoilMult);
-          const spread = (wSpec.adsSpread * 6 + 0.018) * prof.spreadMult * Math.max(0.45, attSpreadFactor);
-          const pellets = wSpec.pellets;
-          for (let p = 0; p < pellets; p++) {
-            this.ballistics.spawnProjectile({
-              ownerId: a.id,
-              ownerName: a.name,
-              isPlayer: false,
-              weapon: wSpec,
-              origin: eyePos,
-              direction: aimDir,
-              spreadRad: spread + (pellets > 1 ? wSpec.hipSpread : 0)
-            });
-          }
-          a.ammoInMag--;
-          if (a.ammoInMag <= 0) {
-            a.reloadTimer = wSpec.reloadTime * magSpec.reloadMult * 1.15;
-          }
-          a.fireTimer = prof.fireDelayMin + Math.random() * (prof.fireDelayMax - prof.fireDelayMin);
-          const hearDist = muzzleSpec.id === 'suppressor' ? 95 : 180;
-          if (dist < hearDist) onShotAudio(eyePos, a.weaponId);
+          // Final real-time 3D LOS check before firing or throwing — NEVER shoot through walls!
+          const canSeeNow = this.hasLineOfSight(eyePos, { x: target.position.x, y: tgtY, z: target.position.z })
+            && this.hasLineOfSight(eyePos, { x: aimX, y: tgtY, z: aimZ });
+          if (!canSeeNow) {
+            a.targetId = null;
+          } else {
+            const aimDir = { x: aimX - eyePos.x, y: tgtY - eyePos.y, z: aimZ - eyePos.z };
+            const attSpreadFactor = scopeSpec.spreadMult * gripSpec.spreadMult * (0.7 + 0.3 * muzzleSpec.recoilMult);
+            const spread = (wSpec.adsSpread * 6 + 0.018) * prof.spreadMult * Math.max(0.45, attSpreadFactor);
+            const pellets = wSpec.pellets;
+            for (let p = 0; p < pellets; p++) {
+              this.ballistics.spawnProjectile({
+                ownerId: a.id,
+                ownerName: a.name,
+                isPlayer: false,
+                weapon: wSpec,
+                origin: eyePos,
+                direction: aimDir,
+                spreadRad: spread + (pellets > 1 ? wSpec.hipSpread : 0)
+              });
+            }
+            a.ammoInMag--;
+            if (a.ammoInMag <= 0 && (a.ammo[wSpec.ammoType] ?? 0) > 0) {
+              a.reloadTimer = wSpec.reloadTime * magSpec.reloadMult * 1.15;
+            }
+            a.fireTimer = prof.fireDelayMin + Math.random() * (prof.fireDelayMax - prof.fireDelayMin);
+            const hearDist = muzzleSpec.id === 'suppressor' ? 95 : 180;
+            if (dist < hearDist) onShotAudio(eyePos, a.weaponId);
 
-          if (a.fragCount > 0 && a.fragCooldown <= 0 && dist > 14 && dist < 38 && Math.random() < prof.fragChance * 0.12) {
-            a.throwables.frag = Math.max(0, a.throwables.frag - 1);
-            this.syncMedAndFragCounts(a);
-            a.fragCooldown = 18;
-            this.throwables.spawnDirectThrow(
-              'frag',
-              { x: eyePos.x, y: eyePos.y + 0.2, z: eyePos.z },
-              { x: (dx / dist) * Math.min(20, dist * 0.72), y: 6.2 + dist * 0.1, z: (dz / dist) * Math.min(20, dist * 0.72) },
-              a.id,
-              a.name,
-              false,
-              5.0
-            );
+            if (a.fragCount > 0 && a.fragCooldown <= 0 && dist > 14 && dist < 38 && Math.random() < prof.fragChance * 0.12) {
+              a.throwables.frag = Math.max(0, a.throwables.frag - 1);
+              this.syncMedAndFragCounts(a);
+              a.fragCooldown = 18;
+              this.throwables.spawnDirectThrow(
+                'frag',
+                { x: eyePos.x, y: eyePos.y + 0.2, z: eyePos.z },
+                { x: (dx / dist) * Math.min(20, dist * 0.72), y: 6.2 + dist * 0.1, z: (dz / dist) * Math.min(20, dist * 0.72) },
+                a.id,
+                a.name,
+                false,
+                5.0
+              );
+            }
           }
         }
       }
@@ -1212,7 +1327,9 @@ export class AISystem {
   }
 
   private findBestVisibleTarget(a: AIAgent, player: CombatantHitboxInfo, maxRange: number): CombatantHitboxInfo | null {
-    const eyeA = { x: a.position.x, y: a.position.y + 1.5, z: a.position.z };
+    const eyeA = { x: a.position.x, y: a.position.y + (a.stance === 'crouch' ? 1.05 : 1.50), z: a.position.z };
+    const fx = -Math.sin(a.yaw);
+    const fz = -Math.cos(a.yaw);
     let best: CombatantHitboxInfo | null = null;
     let bestDist = maxRange;
 
@@ -1229,16 +1346,27 @@ export class AISystem {
       const dx = c.position.x - a.position.x;
       const dz = c.position.z - a.position.z;
       const dist = Math.hypot(dx, dz);
-      const effectiveRange = c.opticCamoActive ? maxRange * 0.25 : maxRange;
+
+      const stanceMult = c.stance === 'prone' ? 0.58 : c.stance === 'crouch' ? 0.82 : 1.0;
+      const camoMult = c.opticCamoActive ? 0.25 : 1.0;
+      const effectiveRange = maxRange * stanceMult * camoMult;
       if (dist > effectiveRange || dist > bestDist) continue;
 
-      const eyeC = { x: c.position.x, y: c.position.y + (c.stance === 'prone' ? 0.35 : c.stance === 'crouch' ? 0.95 : 1.4), z: c.position.z };
-      if (this.throwables.isBlockedBySmoke(eyeA, eyeC)) continue;
-      const hit = this.collision.raycast(eyeA, { x: eyeC.x - eyeA.x, y: eyeC.y - eyeA.y, z: eyeC.z - eyeA.z }, dist - 0.6);
-      if (!hit.hit) {
-        bestDist = dist;
-        best = c;
+      // Enforce realistic FOV cone (rear detection only at close footstep range)
+      if (dist > 0.5) {
+        const dot = (dx / dist) * fx + (dz / dist) * fz;
+        const isTrackedOrAlert = a.alertTimer > 0 || a.targetId === c.id;
+        const minDot = isTrackedOrAlert ? -0.26 : 0.31; // ~210° when alert/tracking, ~144° normally
+        if (dot < minDot) {
+          const rearDist = c.stance === 'prone' ? 4.5 : c.stance === 'crouch' ? 7.5 : 13.0;
+          if (dist > rearDist) continue;
+        }
       }
+
+      const eyeC = { x: c.position.x, y: c.position.y + (c.stance === 'prone' ? 0.35 : c.stance === 'crouch' ? 0.95 : 1.38), z: c.position.z };
+      if (!this.hasLineOfSight(eyeA, eyeC)) continue;
+      bestDist = dist;
+      best = c;
     }
     return best;
   }

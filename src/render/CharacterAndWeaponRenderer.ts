@@ -193,6 +193,7 @@ export class ViewmodelAndCharacterRenderer {
   private aiRigs = new Map<string, SoldierRig>();
   private entityGroup = new THREE.Group();
 
+  public readonly vmAnchor = new THREE.Group();
   public readonly vmGroup = new THREE.Group();
   private vmWeaponRoot: THREE.Group | null = null;
   private vmFlash: THREE.Mesh;
@@ -243,8 +244,10 @@ export class ViewmodelAndCharacterRenderer {
     this.vmGrenade.position.set(0.22, -0.20, -0.44);
     this.vmGrenade.visible = false;
 
+    this.vmAnchor.rotation.order = 'YXZ';
+    this.vmAnchor.add(this.vmGroup);
     this.vmGroup.add(this.vmFlash, this.vmGrenade);
-    camera.add(this.vmGroup);
+    camera.add(this.vmAnchor);
   }
 
   public triggerMuzzleFlash(color = '#fef08a'): void {
@@ -270,7 +273,10 @@ export class ViewmodelAndCharacterRenderer {
     bobPhase: number;
     isMoving: boolean;
     camoActive: boolean;
+    freeLookYaw?: number;
+    freeLookPitch?: number;
   }): void {
+    this.vmAnchor.rotation.set(-(params.freeLookPitch ?? 0), -(params.freeLookYaw ?? 0), 0);
     if (this.flashTimer > 0) {
       this.flashTimer -= params.dt;
       if (this.flashTimer <= 0) this.vmFlash.visible = false;
@@ -397,6 +403,7 @@ export class ViewmodelAndCharacterRenderer {
       rig.root.visible = true;
       rig.root.position.set(a.position.x, a.position.y, a.position.z);
       rig.root.rotation.y = a.yaw;
+      rig.gun.visible = Boolean(a.weaponId) && !a.isParachuting && a.state !== 'FREEFALL';
       animateSoldierRig(rig, a.stance, a.lean, a.walkPhase, Boolean(a.isParachuting), a.state === 'FREEFALL', false);
     }
     for (const [id, rig] of this.aiRigs.entries()) {

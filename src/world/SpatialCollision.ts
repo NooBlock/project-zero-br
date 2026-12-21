@@ -432,7 +432,7 @@ export class SpatialCollision {
     }
 
     if (!options?.ignoreTerrain) {
-      const step = Math.max(0.5, Math.min(2.5, bestDist / 40));
+      const step = Math.max(0.5, Math.min(1.5, bestDist / 60));
       let prevT = 0;
       let prevDiff = origin.y - this.terrain.getHeight(origin.x, origin.z);
       for (let t = step; t <= bestDist + step; t += step) {

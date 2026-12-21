@@ -77,7 +77,7 @@ export class ESPRenderer {
           ctx.fillStyle = hpFrac > 0.5 ? '#22c55e' : hpFrac > 0.25 ? '#f59e0b' : '#ef4444';
           ctx.fillRect(x - 6, y + h * (1 - hpFrac), 4, h * hpFrac);
 
-          const wName = WEAPONS[a.weaponId]?.shortName ?? '';
+          const wName = a.weaponId ? (WEAPONS[a.weaponId]?.shortName ?? '') : '空手';
           ctx.fillStyle = '#fff';
           ctx.fillText(`${a.name} [${Math.round(dist)}m]`, pHead.sx, y - 5);
           ctx.fillStyle = '#fde047';

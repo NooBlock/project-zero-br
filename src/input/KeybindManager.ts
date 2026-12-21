@@ -14,6 +14,7 @@ export type KeyAction =
   | 'fire'
   | 'reloadOrPin'
   | 'toggleCamera'
+  | 'freeLook'
   | 'slotPrimary'
   | 'slotSecondary'
   | 'slotUnarmed'
@@ -44,6 +45,7 @@ export const ACTION_LABELS: Record<KeyAction, string> = {
   fire: '开火 / 扔雷',
   reloadOrPin: '换弹 / 手雷拉环5秒',
   toggleCamera: '切换 FPP / TPP',
+  freeLook: '自由视角 (按住环顾四周)',
   slotPrimary: '主武器',
   slotSecondary: '副武器',
   slotUnarmed: '空手收枪',
@@ -75,6 +77,7 @@ export const DEFAULT_KEYBINDS: Record<KeyAction, string> = {
   fire: 'Mouse0',
   reloadOrPin: 'KeyR',
   toggleCamera: 'KeyV',
+  freeLook: 'AltLeft',
   slotPrimary: 'Digit1',
   slotSecondary: 'Digit2',
   slotUnarmed: 'Digit3',
@@ -115,7 +118,11 @@ export function formatCodeLabel(code: string): string {
   if (code === 'Mouse1') return '鼠标中键';
   if (code === 'Mouse2') return '鼠标右键';
   if (code === 'ControlLeft') return 'Left Ctrl';
+  if (code === 'ControlRight') return 'Right Ctrl';
   if (code === 'ShiftLeft') return 'Left Shift';
+  if (code === 'ShiftRight') return 'Right Shift';
+  if (code === 'AltLeft') return 'Left Alt';
+  if (code === 'AltRight') return 'Right Alt';
   if (code === 'Space') return 'Space';
   if (code === 'Escape') return 'Esc';
   if (code.startsWith('Key')) return code.slice(3);
@@ -174,7 +181,7 @@ export class KeybindManager {
       }
       const nav = navigator as Navigator & { keyboard?: { lock?: (codes: string[]) => Promise<void> } };
       if (nav.keyboard?.lock) {
-        await nav.keyboard.lock(['ControlLeft', 'KeyW', 'Tab', 'Escape']);
+        await nav.keyboard.lock(['ControlLeft', 'AltLeft', 'KeyW', 'Tab', 'Escape']);
       }
     } catch {
       // gracefully ignore if unsupported

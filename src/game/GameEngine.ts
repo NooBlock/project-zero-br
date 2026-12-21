@@ -131,6 +131,9 @@ export class GameEngine {
   public isParachuting = false;
   public inVehicleId: string | null = null;
   public vehicleLookYawOffset = 0;
+  public isFreeLooking = false;
+  public freeLookYawOffset = 0;
+  public freeLookPitchOffset = 0;
   public playerAlive = true;
 
   // Vaulting
@@ -385,6 +388,9 @@ export class GameEngine {
       this.playerAlive = true;
       this.inVehicleId = null;
       this.vehicleLookYawOffset = 0;
+      this.isFreeLooking = false;
+      this.freeLookYawOffset = 0;
+      this.freeLookPitchOffset = 0;
       this.vaulting = false;
       this.channel = null;
       this.fireCooldown = 0;
@@ -457,6 +463,9 @@ export class GameEngine {
     this.pauseOpen = false;
     this.cheat.isOpen = false;
     this.wheelMode = 'none';
+    this.isFreeLooking = false;
+    this.freeLookYawOffset = 0;
+    this.freeLookPitchOffset = 0;
     this.exitPointerLock();
     this.onUIUpdate?.();
   }
@@ -516,6 +525,9 @@ export class GameEngine {
     this.pauseOpen = false;
     this.cheat.isOpen = false;
     this.wheelMode = 'none';
+    this.isFreeLooking = false;
+    this.freeLookYawOffset = 0;
+    this.freeLookPitchOffset = 0;
 
     if (!wasOpen) {
       if (which === 'inventory') this.inventoryOpen = true;
@@ -892,7 +904,26 @@ export class GameEngine {
     };
   }
 
+  public getCameraYaw(): number {
+    if (this.inVehicleId) {
+      const vh = this.vehicles.vehicles.find(v => v.id === this.inVehicleId && v.alive);
+      if (vh) return vh.yaw + this.vehicleLookYawOffset;
+    }
+    return this.yaw + this.freeLookYawOffset;
+  }
+
+  public getCameraPitch(): number {
+    return Math.max(-1.46, Math.min(1.46, this.pitch + this.freeLookPitchOffset));
+  }
+
   private bindEvents(): void {
+    window.addEventListener('blur', () => {
+      this.keys.clear();
+      this.mouse0 = false;
+      this.mouse2 = false;
+      this.isFreeLooking = false;
+    });
+
     window.addEventListener('resize', () => {
       const w = window.innerWidth;
       const h = window.innerHeight;
@@ -919,6 +950,14 @@ export class GameEngine {
           this.vehicleLookYawOffset -= e.movementX * sens;
           this.pitch = Math.max(-0.9, Math.min(0.55, this.pitch - e.movementY * sens));
         }
+      } else if (this.isFreeLooking) {
+        const allowFullOrbit = this.cameraMode === 'tpp' || this.phase === 'plane' || this.isFreefalling || this.isParachuting;
+        this.freeLookYawOffset -= e.movementX * sens;
+        if (!allowFullOrbit) {
+          this.freeLookYawOffset = Math.max(-2.18, Math.min(2.18, this.freeLookYawOffset));
+        }
+        const nextPitch = Math.max(-1.38, Math.min(1.38, this.pitch + this.freeLookPitchOffset - e.movementY * sens));
+        this.freeLookPitchOffset = nextPitch - this.pitch;
       } else {
         this.yaw -= e.movementX * sens;
         this.pitch = Math.max(-1.46, Math.min(1.46, this.pitch - e.movementY * sens));
@@ -962,6 +1001,9 @@ export class GameEngine {
             this.lastCookSecTick = 6;
           }
         }
+      } else if (e.button === 1) {
+        if (this.keybinds.matches('freeLook', 'Mouse1')) e.preventDefault();
+        this.keys.add('Mouse1');
       } else if (e.button === 2) {
         this.mouse2 = true;
         if (this.throwables.isAiming) {
@@ -975,6 +1017,8 @@ export class GameEngine {
       if (e.button === 0) {
         this.mouse0 = false;
         if (this.throwables.isAiming && this.phase === 'playing') this.executeThrowRelease();
+      } else if (e.button === 1) {
+        this.keys.delete('Mouse1');
       } else if (e.button === 2) {
         this.mouse2 = false;
       }
@@ -984,7 +1028,10 @@ export class GameEngine {
       if (this.isRebindingKey || this.phase === 'lobby' || this.phase === 'ended') return;
       const code = e.code;
 
-      if (code === 'Tab' || code === 'ControlLeft' || code === 'Space') {
+      if (
+        code === 'Tab' || code === 'ControlLeft' || code === 'Space' ||
+        code === 'AltLeft' || code === 'AltRight' || this.keybinds.matches('freeLook', code)
+      ) {
         if (this.phase === 'playing' || this.phase === 'plane') e.preventDefault();
       }
 
@@ -1086,6 +1133,12 @@ export class GameEngine {
 
     window.addEventListener('keyup', (e) => {
       const code = e.code;
+      if (
+        (this.phase === 'playing' || this.phase === 'plane') &&
+        (code === 'AltLeft' || code === 'AltRight' || this.keybinds.matches('freeLook', code))
+      ) {
+        e.preventDefault();
+      }
       this.keys.delete(code);
 
       if (this.wheelMode !== 'none') {
@@ -1386,6 +1439,23 @@ export class GameEngine {
       y: this.innovation.plane.y,
       z: this.innovation.plane.z
     };
+
+    const canLookAround = !this.inventoryOpen && !this.mapOpen && !this.pauseOpen && !this.cheat.isOpen && this.wheelMode === 'none';
+    const wantFreeLook = canLookAround && !this.isAds && !this.inVehicleId && this.keys.has(this.keybinds.binds.freeLook);
+    if (this.isFreeLooking && !wantFreeLook) {
+      let norm = this.freeLookYawOffset % (Math.PI * 2);
+      if (norm > Math.PI) norm -= Math.PI * 2;
+      if (norm < -Math.PI) norm += Math.PI * 2;
+      this.freeLookYawOffset = norm;
+    }
+    this.isFreeLooking = wantFreeLook;
+    if (!this.isFreeLooking) {
+      const k = Math.min(1, dt * 18);
+      this.freeLookYawOffset += (0 - this.freeLookYawOffset) * k;
+      this.freeLookPitchOffset += (0 - this.freeLookPitchOffset) * k;
+      if (Math.abs(this.freeLookYawOffset) < 0.002) this.freeLookYawOffset = 0;
+      if (Math.abs(this.freeLookPitchOffset) < 0.002) this.freeLookPitchOffset = 0;
+    }
 
     if (this.phase === 'plane') {
       if (this.innovation.plane.active) {
@@ -1860,6 +1930,7 @@ export class GameEngine {
       this.charRenderer.triggerMuzzleFlash(spec.ammoType === 'ENERGY' ? '#38bdf8' : spec.ammoType === '.50BMG' ? '#fb7185' : '#fef08a');
     }
     this.audio.playGunshot(spec.id, muzzle.id === 'suppressor', 1.0);
+    this.ai.notifyGunshot(this.playerPos, muzzle.id === 'suppressor' ? 20 : 65, 'player');
 
     if (inst.ammoInMag <= 0 && !this.cheat.state.infiniteAmmo) {
       this.boltCycleRemaining = 0;
@@ -2028,7 +2099,10 @@ export class GameEngine {
       }
       agent.hp = res.remainingHp;
       agent.hitFlash = 1.0;
-      agent.lastKnownTargetPos = p.isPlayer ? { ...this.playerPos } : agent.lastKnownTargetPos;
+      const incomingSrc = p.isPlayer
+        ? this.playerPos
+        : { x: p.position.x - p.velocity.x * 0.2, y: p.position.y, z: p.position.z - p.velocity.z * 0.2 };
+      this.ai.alertAgent(agent, incomingSrc);
       this.worldRenderer.spawnImpactParticles(ev.point, res.isHeadshot ? '#ef4444' : '#f87171', 6);
 
       if (p.isPlayer) {
@@ -2256,10 +2330,15 @@ export class GameEngine {
 
     const showTpp = (this.cameraMode === 'tpp' || this.phase === 'plane' || this.isFreefalling || this.isParachuting) && !this.isAds && this.phase !== 'lobby';
     const drivingVeh = this.inVehicleId ? this.vehicles.vehicles.find(vh => vh.id === this.inVehicleId && vh.alive) ?? null : null;
+    const camYaw = this.getCameraYaw();
+    const camPitch = this.getCameraPitch();
+    const camCp = Math.cos(camPitch);
+    const camLook = { x: -Math.sin(camYaw) * camCp, y: Math.sin(camPitch), z: -Math.cos(camYaw) * camCp };
 
     if (this.phase === 'plane') {
       const dist = 34;
-      this.camera.position.set(this.playerPos.x - look.x * dist, this.playerPos.y + 12, this.playerPos.z - look.z * dist);
+      const elev = Math.max(4, 12 - Math.sin(camPitch) * 18);
+      this.camera.position.set(this.playerPos.x - camLook.x * dist, this.playerPos.y + elev, this.playerPos.z - camLook.z * dist);
       this.camera.lookAt(this.playerPos.x, this.playerPos.y, this.playerPos.z);
       this.charRenderer.playerRig.root.visible = false;
     } else if (drivingVeh && !showTpp) {
@@ -2286,14 +2365,8 @@ export class GameEngine {
     } else if (showTpp) {
       const camDist = drivingVeh ? 7.6 : this.isFreefalling || this.isParachuting ? 7.0 : 3.9;
       const shoulderOffset = drivingVeh ? 0 : 0.65;
-      const viewYaw = drivingVeh ? drivingVeh.yaw + this.vehicleLookYawOffset : this.yaw;
-      const lookVec = drivingVeh
-        ? {
-            x: -Math.sin(viewYaw) * Math.cos(this.pitch),
-            y: Math.sin(this.pitch),
-            z: -Math.cos(viewYaw) * Math.cos(this.pitch)
-          }
-        : look;
+      const viewYaw = camYaw;
+      const lookVec = camLook;
       const rx = Math.cos(viewYaw);
       const rz = -Math.sin(viewYaw);
       const desired = {
@@ -2311,12 +2384,12 @@ export class GameEngine {
         eye.z + (rayDir.z / rayLen) * safeDist
       );
       this.camera.rotation.order = 'YXZ';
-      this.camera.rotation.set(this.pitch + shakeY, viewYaw + shakeX, -this.lean * 0.08);
+      this.camera.rotation.set(camPitch + shakeY, viewYaw + shakeX, -this.lean * 0.08);
       this.charRenderer.playerRig.root.visible = !drivingVeh;
     } else {
       this.camera.position.set(eye.x, eye.y, eye.z);
       this.camera.rotation.order = 'YXZ';
-      this.camera.rotation.set(this.pitch + shakeY, this.yaw + shakeX, -this.lean * 0.16);
+      this.camera.rotation.set(camPitch + shakeY, camYaw + shakeX, -this.lean * 0.16);
       this.charRenderer.playerRig.root.visible = false;
     }
 
@@ -2339,7 +2412,9 @@ export class GameEngine {
       recoilKick: this.recoilKick,
       reloadProgress: this.channel?.kind === 'reload' ? this.channel.elapsed / this.channel.duration : 0,
       boltProgress: boltState ? boltState.progress : 0,
-      bobPhase: this.bobPhase, isMoving, camoActive
+      bobPhase: this.bobPhase, isMoving, camoActive,
+      freeLookYaw: this.freeLookYawOffset,
+      freeLookPitch: this.freeLookPitchOffset
     });
 
     this.charRenderer.syncAIAgents(this.ai.agents, this.playerPos);

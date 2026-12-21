@@ -308,7 +308,7 @@ export class UIManager {
     const e = this.engine;
     const inv = e.inventory;
     const zone = e.zone.getSnapshot();
-    const bearing = (((-e.yaw * 180) / Math.PI) % 360 + 360) % 360;
+    const bearing = (((-e.getCameraYaw() * 180) / Math.PI) % 360 + 360) % 360;
     const cardinal = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'][Math.round(bearing / 45) % 8];
     const aliveTotal = e.mapConfig.isTrainingRange ? 1 : e.ai.getAliveCount() + (e.playerAlive ? 1 : 0);
 
@@ -372,6 +372,7 @@ export class UIManager {
         </div>
       `;
     }
+    if (e.isFreeLooking) activeBuffs.push(`<div class="buff-pill" style="border-color:#22d3ee;color:#a5f3fc">👁 自由视角 (${formatCodeLabel(e.keybinds.binds.freeLook)})</div>`);
     if (outsideBlue) activeBuffs.push(`<div class="buff-pill" style="border-color:#3b82f6;background:rgba(30,58,138,0.85);color:#bfdbfe">⚡ 你正处于毒圈外 (-${zone.dps} HP/s) · 请尽快进入安全区</div>`);
     if (e.inFireZone) activeBuffs.push(`<div class="buff-pill" style="border-color:#f97316;background:rgba(154,52,18,0.85);color:#fed7aa">🔥 处于燃烧区域！请尽快离开</div>`);
     if (e.innovation.radarActiveTimer > 0) activeBuffs.push(`<div class="buff-pill" style="border-color:#38bdf8;color:#bae6fd">◉ 脉冲雷达扫描中 ${e.innovation.radarActiveTimer.toFixed(1)}s</div>`);
@@ -654,6 +655,13 @@ export class UIManager {
         if (!a.alive || a.inPlane) continue;
         const am = toM(a.position.x, a.position.z); ctx.fillStyle = '#fb7185'; ctx.beginPath(); ctx.arc(am.x, am.y, 2.6, 0, Math.PI * 2); ctx.fill();
       }
+    }
+    const viewYawDiff = e.inVehicleId ? e.vehicleLookYawOffset : e.freeLookYawOffset;
+    if (Math.abs(viewYawDiff) > 0.04) {
+      ctx.save(); ctx.translate(W / 2, H / 2); ctx.rotate(-e.getCameraYaw());
+      ctx.fillStyle = 'rgba(34, 211, 238, 0.28)';
+      ctx.beginPath(); ctx.moveTo(0, 0); ctx.arc(0, 0, 26, -Math.PI / 2 - 0.42, -Math.PI / 2 + 0.42); ctx.closePath(); ctx.fill();
+      ctx.restore();
     }
     ctx.save(); ctx.translate(W / 2, H / 2); ctx.rotate(-e.yaw);
     ctx.fillStyle = '#fde047'; ctx.beginPath(); ctx.moveTo(0, -7); ctx.lineTo(5, 5); ctx.lineTo(0, 2); ctx.lineTo(-5, 5); ctx.closePath(); ctx.fill();
@@ -1489,13 +1497,26 @@ export class UIManager {
       el.addEventListener('click', () => {
         const act = el.getAttribute('data-rebind') as KeyAction;
         this.rebindingAction = act; e.isRebindingKey = true; this.renderModalState(true);
+        const cleanup = () => {
+          this.rebindingAction = null; e.isRebindingKey = false;
+          window.removeEventListener('keydown', onKey, true);
+          window.removeEventListener('mousedown', onMouse, true);
+          this.renderModalState(true);
+        };
         const onKey = (ev: KeyboardEvent) => {
           ev.preventDefault(); ev.stopPropagation();
           e.keybinds.setBind(act, ev.code);
-          this.rebindingAction = null; e.isRebindingKey = false;
-          window.removeEventListener('keydown', onKey, true); this.renderModalState(true);
+          cleanup();
+        };
+        const onMouse = (ev: MouseEvent) => {
+          if (ev.button === 1) {
+            ev.preventDefault(); ev.stopPropagation();
+            e.keybinds.setBind(act, 'Mouse1');
+            cleanup();
+          }
         };
         window.addEventListener('keydown', onKey, true);
+        window.addEventListener('mousedown', onMouse, true);
       });
     });
   }
