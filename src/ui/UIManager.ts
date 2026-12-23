@@ -1,5 +1,6 @@
 import { GameEngine, MAP_LIST } from '../game/GameEngine';
-import { WEAPON_LIST, WEAPONS } from '../data/weapons';
+import { AMMO_DISPLAY, AmmoType, WEAPON_LIST, WEAPONS } from '../data/weapons';
+import { clampMapViewport, computeCompassMarkerOffset, mapCanvasToWorld, worldToMapCanvas } from '../core/MapCompassUtils';
 import {
   ACTIVE_CHIPS,
   ActiveChipId,
@@ -57,6 +58,11 @@ export class UIManager {
   private pauseTab: PauseTab = 'settings';
   private codexCat: CodexCat = 'weapons';
   private wheelMouseHandler: ((ev: MouseEvent) => void) | null = null;
+  private mapZoom = 1;
+  private mapCenterX = 0;
+  private mapCenterZ = 0;
+  private mapWindowCleanup: (() => void) | null = null;
+  private lastMapId = '';
 
   constructor(engine: GameEngine, root: HTMLElement) {
     this.engine = engine;
@@ -131,6 +137,10 @@ export class UIManager {
 
     const e = this.engine;
     this.fullmapCanvas = null;
+    if (this.mapWindowCleanup) {
+      this.mapWindowCleanup();
+      this.mapWindowCleanup = null;
+    }
     this.detachWheelMouseListener();
 
     if (e.phase === 'lobby') { this.renderLobby(); return; }
@@ -386,6 +396,30 @@ export class UIManager {
     const isRedDotAds = e.isAds && activeW?.attachments.scope === 'reddot';
     const boltState = e.getBoltCycleState();
 
+    const markerInfo = e.mapMarker ? computeCompassMarkerOffset(e.playerPos, e.getCameraYaw(), e.mapMarker) : null;
+    const compassTicksHtml = (() => {
+      const cardLabels: Record<number, string> = { 0: 'N', 45: 'NE', 90: 'E', 135: 'SE', 180: 'S', 225: 'SW', 270: 'W', 315: 'NW' };
+      const halfSpan = 75;
+      const startDeg = Math.floor((bearing - halfSpan) / 15) * 15;
+      const parts: string[] = [];
+      for (let d = startDeg; d <= bearing + halfSpan; d += 15) {
+        const rel = d - bearing;
+        const pct = 50 + (rel / halfSpan) * 50;
+        if (pct < 2 || pct > 98) continue;
+        const norm = ((d % 360) + 360) % 360;
+        const cName = cardLabels[norm];
+        const isMajor = Boolean(cName);
+        parts.push(`<div class="compass-tick ${isMajor ? 'major' : ''}" style="left:${pct.toFixed(1)}%"><span>${cName ?? norm}</span><i></i></div>`);
+      }
+      if (markerInfo) {
+        const clamped = Math.max(-72, Math.min(72, markerInfo.relDeg));
+        const pct = 50 + (clamped / halfSpan) * 50;
+        const edge = markerInfo.relDeg < -72 ? '◀' : markerInfo.relDeg > 72 ? '▶' : '▼';
+        parts.push(`<div class="compass-marker-pin" style="left:${pct.toFixed(1)}%" title="标点 ${Math.round(markerInfo.markerBearingDeg)}°">${edge}</div>`);
+      }
+      return parts.join('');
+    })();
+
     this.hudLayer.innerHTML = `
       ${e.damageFlash > 0.02 ? `<div class="damage-vignette" style="opacity:${e.damageFlash}"></div>` : ''}
       ${outsideBlue ? `<div class="blue-vignette"></div>` : ''}
@@ -407,11 +441,16 @@ export class UIManager {
 
       <div class="hud-top">
         <div class="compass">
-          <span style="color:#94a3b8">${cardinal}</span>
-          <span style="color:#fde047">${Math.round(bearing)}°</span>
-          <span style="color:#38bdf8">${e.cameraMode.toUpperCase()}${activeVeh ? '·车' : ''}</span>
+          <div class="compass-tape">${compassTicksHtml}</div>
+          <div class="compass-center-caret"></div>
+          <div class="compass-readout">
+            <span style="color:#94a3b8">${cardinal}</span>
+            <span style="color:#fde047">${Math.round(bearing)}°</span>
+            <span style="color:#38bdf8">${e.cameraMode.toUpperCase()}${activeVeh ? '·车' : ''}</span>
+          </div>
         </div>
-        <div style="display:flex;gap:6px;align-items:center;margin-top:4px;">
+        ${markerInfo ? `<div class="compass-marker-pill">📍 标点 ${Math.round(markerInfo.markerBearingDeg)}° · ${markerInfo.distance >= 1000 ? `${(markerInfo.distance / 1000).toFixed(2)}km` : `${Math.round(markerInfo.distance)}m`}</div>` : ''}
+        <div style="display:flex;gap:6px;align-items:center;margin-top:2px;">
           <div class="weather-pill" style="border-color:${wSpec.color};color:${wSpec.color}">
             <span>${wSpec.icon} ${wSpec.name}</span>
             ${wSpdPenalty > 0 ? `<span style="color:#fbbf24">移速-${wSpdPenalty}%</span>` : ''}
@@ -556,7 +595,7 @@ export class UIManager {
     const key = `${e.mapConfig.id}|${e.mapConfig.seed}|${e.worldData.buildingsFootprints.length}`;
     if (this.topoCanvas && this.topoMapKey === key) return this.topoCanvas;
 
-    const size = e.mapConfig.isTrainingRange ? 256 : 384;
+    const size = e.mapConfig.isTrainingRange ? 512 : 1024;
     const canvas = document.createElement('canvas');
     canvas.width = size;
     canvas.height = size;
@@ -654,6 +693,24 @@ export class UIManager {
       for (const a of e.ai.agents) {
         if (!a.alive || a.inPlane) continue;
         const am = toM(a.position.x, a.position.z); ctx.fillStyle = '#fb7185'; ctx.beginPath(); ctx.arc(am.x, am.y, 2.6, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+    if (e.mapMarker) {
+      const mp = toM(e.mapMarker.x, e.mapMarker.z);
+      const pad = 10;
+      const inBounds = mp.x >= pad && mp.x <= W - pad && mp.y >= pad && mp.y <= H - pad;
+      if (inBounds) {
+        ctx.fillStyle = '#fbbf24';
+        ctx.beginPath(); ctx.arc(mp.x, mp.y, 4.5, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#0f172a'; ctx.lineWidth = 1.5; ctx.stroke();
+      } else {
+        const ang = Math.atan2(mp.y - H / 2, mp.x - W / 2);
+        const ex = Math.max(pad, Math.min(W - pad, W / 2 + Math.cos(ang) * (W / 2 - pad)));
+        const ey = Math.max(pad, Math.min(H - pad, H / 2 + Math.sin(ang) * (H / 2 - pad)));
+        ctx.save(); ctx.translate(ex, ey); ctx.rotate(ang + Math.PI / 2);
+        ctx.fillStyle = '#fbbf24';
+        ctx.beginPath(); ctx.moveTo(0, -6); ctx.lineTo(5, 4); ctx.lineTo(-5, 4); ctx.closePath(); ctx.fill();
+        ctx.restore();
       }
     }
     const viewYawDiff = e.inVehicleId ? e.vehicleLookYawOffset : e.freeLookYawOffset;
@@ -816,9 +873,9 @@ export class UIManager {
           <div style="display:flex;justify-content:space-between;align-items:center;">
             <div style="display:flex;align-items:center;gap:8px;color:${spec.isAirdropOnly ? '#fb7185' : '#f8fafc'}">
               ${getItemSvgIcon('weapon')}
-              <div><b>[${slot === 'primary' ? '1' : '2'}] ${spec.shortName}</b> <small style="color:#94a3b8">${spec.ammoType}</small></div>
+              <div><b>[${slot === 'primary' ? '1' : '2'}] ${spec.shortName}</b> <small class="ammo-tag" style="color:${AMMO_DISPLAY[spec.ammoType].color};border-color:${AMMO_DISPLAY[spec.ammoType].color}66">${spec.ammoType}</small></div>
             </div>
-            <b style="color:#fbbf24">${w.ammoInMag}/${inv.ammo[spec.ammoType]}</b>
+            <b style="color:${AMMO_DISPLAY[spec.ammoType].color}">${w.ammoInMag}/${inv.ammo[spec.ammoType]}</b>
           </div>
           <div class="att-slots">
             <div class="att-slot ${scId !== 'iron' ? 'filled' : ''}" draggable="${scId !== 'iron'}" data-eq-kind="scope" data-eq-slot="${slot}" data-eq-id="${scId}" data-drop-att="scope:${slot}">
@@ -867,27 +924,35 @@ export class UIManager {
                     <span>★ ${c.label}</span>
                     ${c.subLabel ? `<span style="font-size:10px;color:#cbd5e1;font-weight:400;">${c.subLabel}</span>` : ''}
                   </div>
-                  ${(c.contents ?? []).map(item => `
-                    <div class="inv-item" draggable="true" data-drag-cid="${c.id}" data-drag-iid="${item.id}" data-drag-kind="${item.kind}">
-                      <div class="inv-item-left"><span style="color:${item.color}">${getItemSvgIcon(item.kind, item.scopeId ?? item.medId ?? item.gripId ?? item.magId)}</span><span>${item.label}${item.subLabel ? ` <small style="color:#94a3b8">${item.subLabel}</small>` : ''}</span></div>
+                  ${(c.contents ?? []).map(item => {
+                    const aCol = item.kind === 'ammo' && item.ammoType ? AMMO_DISPLAY[item.ammoType].color : '';
+                    const rowStyle = aCol ? `border-left:3.5px solid ${aCol};background:${aCol}18;` : '';
+                    const icoCol = aCol || item.color;
+                    return `
+                    <div class="inv-item" style="${rowStyle}" draggable="true" data-drag-cid="${c.id}" data-drag-iid="${item.id}" data-drag-kind="${item.kind}">
+                      <div class="inv-item-left"><span style="color:${icoCol}">${getItemSvgIcon(item.kind, item.scopeId ?? item.medId ?? item.gripId ?? item.magId)}</span><span style="${aCol ? `color:${aCol};font-weight:700;` : ''}">${item.label}${item.subLabel ? ` <small style="color:#cbd5e1">${item.subLabel}</small>` : ''}</span></div>
                       <button class="btn" style="padding:2px 7px;font-size:10px;" data-cid="${c.id}" data-iid="${item.id}">拾取</button>
-                    </div>
-                  `).join('')}
+                    </div>`;
+                  }).join('')}
                 </div>
               `).join('')}
 
-              ${vicinity.length === 0 ? '<p style="font-size:12px;color:#64748b;">周围 5.5m 内暂无散落物资（拖到此处可丢弃物品）</p>' : vicinity.map(item => `
-                <div class="inv-item" draggable="true" data-g-id="${item.id}" data-g-kind="${item.kind}" data-g-sub="${item.scopeId ?? item.muzzleId ?? item.gripId ?? item.magId ?? item.weaponId ?? ''}">
+              ${vicinity.length === 0 ? '<p style="font-size:12px;color:#64748b;">周围 5.5m 内暂无散落物资（拖到此处可丢弃物品）</p>' : vicinity.map(item => {
+                const aCol = item.kind === 'ammo' && item.ammoType ? AMMO_DISPLAY[item.ammoType].color : '';
+                const rowStyle = aCol ? `border-left:3.5px solid ${aCol};background:${aCol}18;` : '';
+                const icoCol = aCol || (item.rarity === 'mythic' ? '#f43f5e' : item.rarity === 'epic' ? '#c084fc' : item.rarity === 'rare' ? '#38bdf8' : '#cbd5e1');
+                return `
+                <div class="inv-item" style="${rowStyle}" draggable="true" data-g-id="${item.id}" data-g-kind="${item.kind}" data-g-sub="${item.scopeId ?? item.muzzleId ?? item.gripId ?? item.magId ?? item.weaponId ?? ''}">
                   <div class="inv-item-left">
-                    <span style="color:${item.rarity === 'mythic' ? '#f43f5e' : item.rarity === 'epic' ? '#c084fc' : item.rarity === 'rare' ? '#38bdf8' : '#cbd5e1'}">${getItemSvgIcon(item.kind, item.scopeId ?? item.medId ?? item.gripId ?? item.magId)}</span>
+                    <span style="color:${icoCol}">${getItemSvgIcon(item.kind, item.scopeId ?? item.medId ?? item.gripId ?? item.magId)}</span>
                     <div>
-                      <div style="font-weight:600">${item.label}</div>
+                      <div style="font-weight:${aCol ? 700 : 600};${aCol ? `color:${aCol}` : ''}">${item.label}</div>
                       ${item.subLabel ? `<div style="font-size:10px;color:#94a3b8">${item.subLabel}</div>` : ''}
                     </div>
                   </div>
                   <button class="btn" style="padding:2px 7px;font-size:10px;" data-pick-g="${item.id}">拾取</button>
-                </div>
-              `).join('')}
+                </div>`;
+              }).join('')}
             </div>
 
             <!-- MIDDLE: BACKPACK & CAPACITY BAR -->
@@ -917,8 +982,20 @@ export class UIManager {
               ${inv.spareMags.map(mg => `<div class="inv-item" draggable="true" data-sp-kind="mag" data-sp-id="${mg}"><div class="inv-item-left"><span style="color:#a3e635">${getItemSvgIcon('mag', mg)}</span><span>${MAGS[mg].name} <small style="color:#64748b">(${MAGS[mg].weight})</small></span></div><button class="btn" style="padding:2px 6px;font-size:10px;" data-eq-sp="mag:${mg}">装主枪</button></div>`).join('')}
 
               <div style="font-size:11px;color:#fbbf24;margin:10px 0 4px;font-weight:700;">弹药储备 (拖左侧/右键丢弃 · Shift+右键丢一半)</div>
-              <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:4px;font-size:11px;">
-                ${Object.entries(inv.ammo).filter(([, v]) => v > 0).map(([k, v]) => `<div class="inv-item" draggable="true" data-stack-kind="ammo" data-stack-key="${k}" data-stack-qty="${v}" style="margin-bottom:2px;"><span>${k}: <b>${v}</b></span><button class="btn" style="padding:1px 5px;font-size:10px;" data-drop-stack="ammo:${k}:30">-</button></div>`).join('')}
+              <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:5px;font-size:11px;">
+                ${Object.entries(inv.ammo).filter(([, v]) => v > 0).map(([k, v]) => {
+                  const meta = AMMO_DISPLAY[k as AmmoType];
+                  const col = meta?.color ?? '#fbbf24';
+                  const lbl = meta?.label ?? k;
+                  return `<div class="inv-item ammo-chip" draggable="true" data-stack-kind="ammo" data-stack-key="${k}" data-stack-qty="${v}" style="margin-bottom:1px;border-left:4px solid ${col};background:${col}1f;border-color:${col}55;">
+                    <span style="display:flex;align-items:center;gap:5px;min-width:0;">
+                      <i class="ammo-dot" style="background:${col};box-shadow:0 0 6px ${col}aa;"></i>
+                      <span style="color:${col};font-weight:700;white-space:nowrap;">${lbl}</span>
+                      <b style="color:#f8fafc;">${v}</b>
+                    </span>
+                    <button class="btn" style="padding:1px 5px;font-size:10px;" data-drop-stack="ammo:${k}:30">-</button>
+                  </div>`;
+                }).join('')}
               </div>
 
               <div style="font-size:11px;color:#4ade80;margin:8px 0 4px;font-weight:700;">医疗 / 投掷 / 辅助 (拖左侧/右键全丢 · Shift+右键丢一半)</div>
@@ -1175,30 +1252,173 @@ export class UIManager {
 
   private renderFullMapModal(): void {
     const e = this.engine;
+    if (this.lastMapId !== e.mapConfig.id) {
+      this.lastMapId = e.mapConfig.id;
+      this.mapZoom = 1;
+      this.mapCenterX = 0;
+      this.mapCenterZ = 0;
+    }
+    const clamped = clampMapViewport(this.mapCenterX, this.mapCenterZ, this.mapZoom, e.mapConfig.halfSize);
+    this.mapCenterX = clamped.centerX;
+    this.mapCenterZ = clamped.centerZ;
+    this.mapZoom = clamped.zoom;
+
     this.modalLayer.innerHTML = `
       <div class="modal-backdrop">
-        <div class="modal-card" style="width:min(640px,94vw);text-align:center;">
-          <div style="display:flex;justify-content:space-between;align-items:center;">
+        <div class="modal-card" style="width:min(760px,95vw);text-align:center;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
             <h3>${e.mapConfig.name} (${e.mapConfig.size}m) · 战术大地图</h3>
-            <button class="btn" id="btn-map-close">关闭 (M)</button>
+            <div class="map-toolbar">
+              <span class="map-zoom-badge" id="map-zoom-val">${this.mapZoom.toFixed(1)}×</span>
+              <button class="btn" id="btn-map-center">定位到我</button>
+              <button class="btn" id="btn-map-reset">重置 1×</button>
+              <button class="btn ${e.mapMarker ? 'active' : ''}" id="btn-map-clear-marker">清除标点</button>
+              <button class="btn" id="btn-map-close">关闭 (M)</button>
+            </div>
           </div>
-          <p style="font-size:12px;color:#38bdf8;margin-top:4px;">右键点击地图任意位置即可【瞬移】到该地点！</p>
-          <canvas class="fullmap-canvas" id="fullmap-canvas" width="520" height="520"></canvas>
+          <p style="font-size:11.5px;color:#38bdf8;margin-top:5px;">滚轮缩放 (1–6×) · 左键拖拽平移 · 左键单击设置/取消标点 · 右键瞬移</p>
+          <canvas class="fullmap-canvas" id="fullmap-canvas" width="600" height="600"></canvas>
         </div>
       </div>
     `;
-    this.modalLayer.querySelector('#btn-map-close')?.addEventListener('click', () => e.toggleOverlay('map'));
     const c = this.modalLayer.querySelector('#fullmap-canvas') as HTMLCanvasElement;
     this.fullmapCanvas = c;
+
+    const updateZoomBadge = () => {
+      const el = this.modalLayer.querySelector('#map-zoom-val');
+      if (el) el.textContent = `${this.mapZoom.toFixed(1)}×`;
+      const clr = this.modalLayer.querySelector('#btn-map-clear-marker');
+      if (clr) clr.classList.toggle('active', Boolean(e.mapMarker));
+    };
+
+    const getVp = () => {
+      const vp = clampMapViewport(this.mapCenterX, this.mapCenterZ, this.mapZoom, e.mapConfig.halfSize);
+      this.mapCenterX = vp.centerX;
+      this.mapCenterZ = vp.centerZ;
+      this.mapZoom = vp.zoom;
+      return vp;
+    };
+
+    this.modalLayer.querySelector('#btn-map-close')?.addEventListener('click', () => e.toggleOverlay('map'));
+    this.modalLayer.querySelector('#btn-map-center')?.addEventListener('click', () => {
+      this.mapCenterX = e.playerPos.x;
+      this.mapCenterZ = e.playerPos.z;
+      getVp();
+      this.drawFullMap();
+    });
+    this.modalLayer.querySelector('#btn-map-reset')?.addEventListener('click', () => {
+      this.mapZoom = 1;
+      this.mapCenterX = 0;
+      this.mapCenterZ = 0;
+      updateZoomBadge();
+      this.drawFullMap();
+    });
+    this.modalLayer.querySelector('#btn-map-clear-marker')?.addEventListener('click', () => {
+      e.clearMapMarker();
+      updateZoomBadge();
+      this.drawFullMap();
+    });
+
+    // Mouse wheel zoom anchored at cursor world coordinates
+    c.addEventListener('wheel', (ev) => {
+      ev.preventDefault();
+      const rect = c.getBoundingClientRect();
+      const mx = ((ev.clientX - rect.left) / rect.width) * c.width;
+      const my = ((ev.clientY - rect.top) / rect.height) * c.height;
+      const vpBefore = getVp();
+      const anchorW = mapCanvasToWorld(mx, my, vpBefore, c.width, c.height, e.mapConfig.halfSize);
+      const factor = ev.deltaY < 0 ? 1.25 : 0.8;
+      const nextZoom = Math.max(1, Math.min(6, vpBefore.zoom * factor));
+      const newHalf = e.mapConfig.halfSize / nextZoom;
+      const nextCx = anchorW.x - (mx / c.width - 0.5) * (newHalf * 2);
+      const nextCz = anchorW.z - (my / c.height - 0.5) * (newHalf * 2);
+      const vpAfter = clampMapViewport(nextCx, nextCz, nextZoom, e.mapConfig.halfSize);
+      this.mapCenterX = vpAfter.centerX;
+      this.mapCenterZ = vpAfter.centerZ;
+      this.mapZoom = vpAfter.zoom;
+      updateZoomBadge();
+      this.drawFullMap();
+    }, { passive: false });
+
+    // Left-drag pan & Left-click place/toggle marker
+    let dragging = false;
+    let moved = false;
+    let downX = 0;
+    let downY = 0;
+    let startCx = 0;
+    let startCz = 0;
+
+    const onDown = (ev: MouseEvent) => {
+      if (ev.button !== 0) return;
+      dragging = true;
+      moved = false;
+      downX = ev.clientX;
+      downY = ev.clientY;
+      startCx = this.mapCenterX;
+      startCz = this.mapCenterZ;
+      c.style.cursor = 'grabbing';
+    };
+    const onMove = (ev: MouseEvent) => {
+      if (!dragging) return;
+      const dx = ev.clientX - downX;
+      const dy = ev.clientY - downY;
+      if (Math.hypot(dx, dy) > 4) moved = true;
+      if (!moved) return;
+      const rect = c.getBoundingClientRect();
+      const viewSpan = (e.mapConfig.halfSize / this.mapZoom) * 2;
+      const vp = clampMapViewport(
+        startCx - (dx / Math.max(1, rect.width)) * viewSpan,
+        startCz - (dy / Math.max(1, rect.height)) * viewSpan,
+        this.mapZoom,
+        e.mapConfig.halfSize
+      );
+      this.mapCenterX = vp.centerX;
+      this.mapCenterZ = vp.centerZ;
+      this.drawFullMap();
+    };
+    const onUp = (ev: MouseEvent) => {
+      if (!dragging) return;
+      dragging = false;
+      c.style.cursor = 'grab';
+      if (!moved && ev.button === 0) {
+        const rect = c.getBoundingClientRect();
+        const mx = ((ev.clientX - rect.left) / rect.width) * c.width;
+        const my = ((ev.clientY - rect.top) / rect.height) * c.height;
+        const vp = getVp();
+        if (e.mapMarker) {
+          const ep = worldToMapCanvas(e.mapMarker.x, e.mapMarker.z, vp, c.width, c.height, e.mapConfig.halfSize);
+          if (Math.hypot(ep.x - mx, ep.y - my) < 14) {
+            e.clearMapMarker();
+            updateZoomBadge();
+            this.drawFullMap();
+            return;
+          }
+        }
+        const wPos = mapCanvasToWorld(mx, my, vp, c.width, c.height, e.mapConfig.halfSize);
+        e.setMapMarker(wPos.x, wPos.z);
+        updateZoomBadge();
+        this.drawFullMap();
+      }
+    };
+
+    c.style.cursor = 'grab';
+    c.addEventListener('mousedown', onDown);
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    this.mapWindowCleanup = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+
+    // Right-click teleport works accurately at any zoom/pan!
     c.addEventListener('contextmenu', (ev) => {
       ev.preventDefault();
       const rect = c.getBoundingClientRect();
-      const nx = (ev.clientX - rect.left) / rect.width;
-      const nz = (ev.clientY - rect.top) / rect.height;
-      const wx = (nx * 2 - 1) * e.mapConfig.halfSize;
-      const wz = (nz * 2 - 1) * e.mapConfig.halfSize;
-      e.teleportTo(wx, wz);
-      e.showToast(`已瞬移至 (${Math.round(wx)}, ${Math.round(wz)})`);
+      const mx = ((ev.clientX - rect.left) / rect.width) * c.width;
+      const my = ((ev.clientY - rect.top) / rect.height) * c.height;
+      const wPos = mapCanvasToWorld(mx, my, getVp(), c.width, c.height, e.mapConfig.halfSize);
+      e.teleportTo(wPos.x, wPos.z);
+      e.showToast(`已瞬移至 (${Math.round(wPos.x)}, ${Math.round(wPos.z)})`);
       e.toggleOverlay('map');
     });
     this.drawFullMap();
@@ -1211,37 +1431,52 @@ export class UIManager {
     const e = this.engine;
     const W = c.width; const H = c.height;
     const half = e.mapConfig.halfSize;
-    const toP = (wx: number, wz: number) => ({ x: ((wx + half) / (half * 2)) * W, y: ((wz + half) / (half * 2)) * H });
+    const vp = clampMapViewport(this.mapCenterX, this.mapCenterZ, this.mapZoom, half);
+    const toP = (wx: number, wz: number) => worldToMapCanvas(wx, wz, vp, W, H, half);
+    const pxPerWorld = (W * vp.zoom) / (half * 2);
 
-    ctx.drawImage(this.ensureTopoMap(), 0, 0, W, H);
+    const topo = this.ensureTopoMap();
+    const viewHalf = half / vp.zoom;
+    const sx = ((vp.centerX - viewHalf + half) / (half * 2)) * topo.width;
+    const sy = ((vp.centerZ - viewHalf + half) / (half * 2)) * topo.height;
+    const sw = ((viewHalf * 2) / (half * 2)) * topo.width;
+    const sh = ((viewHalf * 2) / (half * 2)) * topo.height;
+    ctx.clearRect(0, 0, W, H);
+    ctx.drawImage(topo, sx, sy, sw, sh, 0, 0, W, H);
+
     ctx.strokeStyle = 'rgba(255,255,255,0.12)';
-    for (let i = 1; i < 6; i++) {
-      const p = (i / 6) * W;
-      ctx.beginPath(); ctx.moveTo(p, 0); ctx.lineTo(p, H); ctx.stroke();
-      ctx.beginPath(); ctx.moveTo(0, p); ctx.lineTo(W, p); ctx.stroke();
+    ctx.lineWidth = 1;
+    const gridCount = vp.zoom >= 3 ? 12 : 6;
+    for (let i = 1; i < gridCount; i++) {
+      const worldCoord = -half + (i / gridCount) * (half * 2);
+      const pv = toP(worldCoord, worldCoord);
+      ctx.beginPath(); ctx.moveTo(pv.x, 0); ctx.lineTo(pv.x, H); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(0, pv.y); ctx.lineTo(W, pv.y); ctx.stroke();
     }
-    ctx.font = 'bold 10.5px system-ui'; ctx.textAlign = 'center';
+    ctx.font = `bold ${vp.zoom >= 2.2 ? 12 : 10.5}px system-ui`;
+    ctx.textAlign = 'center';
     for (const poi of e.mapConfig.pois) {
       const p = toP(poi.x, poi.z);
-      ctx.fillStyle = 'rgba(0,0,0,0.68)'; ctx.fillText(poi.name, p.x + 1, p.y + 4);
+      if (p.x < -60 || p.x > W + 60 || p.y < -20 || p.y > H + 20) continue;
+      ctx.fillStyle = 'rgba(0,0,0,0.72)'; ctx.fillText(poi.name, p.x + 1, p.y + 4);
       ctx.fillStyle = '#fff'; ctx.fillText(poi.name, p.x, p.y + 3);
     }
     if (e.innovation.plane.active && e.innovation.plane.isMatchPlane) {
       const s = toP(e.innovation.plane.startX, e.innovation.plane.startZ);
       const t = toP(e.innovation.plane.endX, e.innovation.plane.endZ);
-      ctx.strokeStyle = 'rgba(255,255,255,0.65)'; ctx.setLineDash([6, 6]);
+      ctx.strokeStyle = 'rgba(255,255,255,0.68)'; ctx.setLineDash([6, 6]); ctx.lineWidth = 2;
       ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(t.x, t.y); ctx.stroke(); ctx.setLineDash([]);
     }
     if (e.innovation.anomaly.type !== 'NONE') {
       const a = toP(e.innovation.anomaly.x, e.innovation.anomaly.z);
       ctx.strokeStyle = ANOMALY_META[e.innovation.anomaly.type].color; ctx.lineWidth = 2.5;
-      ctx.beginPath(); ctx.arc(a.x, a.y, (e.innovation.anomaly.radius / (half * 2)) * W, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath(); ctx.arc(a.x, a.y, e.innovation.anomaly.radius * pxPerWorld, 0, Math.PI * 2); ctx.stroke();
     }
     if (e.zone.stage !== 'disabled') {
       const s = toP(e.zone.safeX, e.zone.safeZ);
-      ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(s.x, s.y, (e.zone.safeRadius / (half * 2)) * W, 0, Math.PI * 2); ctx.stroke();
+      ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(s.x, s.y, e.zone.safeRadius * pxPerWorld, 0, Math.PI * 2); ctx.stroke();
       const b = toP(e.zone.blueX, e.zone.blueZ);
-      ctx.strokeStyle = '#3b82f6'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(b.x, b.y, (e.zone.blueRadius / (half * 2)) * W, 0, Math.PI * 2); ctx.stroke();
+      ctx.strokeStyle = '#3b82f6'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(b.x, b.y, e.zone.blueRadius * pxPerWorld, 0, Math.PI * 2); ctx.stroke();
     }
     for (const drop of e.innovation.airdrops) {
       const p = toP(drop.x, drop.z); ctx.fillStyle = '#ef4444'; ctx.fillRect(p.x - 5, p.y - 5, 10, 10);
@@ -1252,7 +1487,38 @@ export class UIManager {
         const p = toP(a.position.x, a.position.z); ctx.fillStyle = '#fb7185'; ctx.beginPath(); ctx.arc(p.x, p.y, 3.2, 0, Math.PI * 2); ctx.fill();
       }
     }
+
     const pl = toP(e.playerPos.x, e.playerPos.z);
+
+    // Tactical map marker + dashed line + distance badge
+    if (e.mapMarker) {
+      const mp = toP(e.mapMarker.x, e.mapMarker.z);
+      const dist = Math.hypot(e.mapMarker.x - e.playerPos.x, e.mapMarker.z - e.playerPos.z);
+      ctx.strokeStyle = 'rgba(251,191,36,0.85)';
+      ctx.lineWidth = 1.8;
+      ctx.setLineDash([5, 5]);
+      ctx.beginPath(); ctx.moveTo(pl.x, pl.y); ctx.lineTo(mp.x, mp.y); ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.fillStyle = '#fbbf24';
+      ctx.beginPath();
+      ctx.moveTo(mp.x, mp.y);
+      ctx.lineTo(mp.x - 7, mp.y - 14);
+      ctx.arc(mp.x, mp.y - 15, 7, Math.PI, 0, false);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = '#0f172a'; ctx.lineWidth = 1.5; ctx.stroke();
+      ctx.fillStyle = '#0f172a';
+      ctx.beginPath(); ctx.arc(mp.x, mp.y - 15, 2.8, 0, Math.PI * 2); ctx.fill();
+
+      const dLabel = dist >= 1000 ? `${(dist / 1000).toFixed(2)}km` : `${Math.round(dist)}m`;
+      ctx.font = 'bold 11px system-ui';
+      ctx.fillStyle = 'rgba(2,6,23,0.85)';
+      ctx.fillRect(mp.x - 24, mp.y + 4, 48, 15);
+      ctx.fillStyle = '#fde047';
+      ctx.fillText(dLabel, mp.x, mp.y + 15);
+    }
+
     ctx.fillStyle = '#fde047'; ctx.beginPath(); ctx.arc(pl.x, pl.y, 6, 0, Math.PI * 2); ctx.fill();
     ctx.strokeStyle = '#000'; ctx.lineWidth = 1.5; ctx.stroke();
   }

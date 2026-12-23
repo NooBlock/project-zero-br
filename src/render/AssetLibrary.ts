@@ -1,7 +1,8 @@
 import * as THREE from 'three';
-import { WEAPONS } from '../data/weapons';
+import { AMMO_DISPLAY, WEAPONS } from '../data/weapons';
 import { ACTIVE_CHIPS, AttachmentKind, GripId, MagId, MuzzleId, PASSIVE_CHIPS, ScopeId } from '../data/items';
 import { LootItem, WeaponAttachments } from '../core/types';
+import { pbrMaterials } from './PBRMaterialLibrary';
 
 const matCache = new Map<string, THREE.Material>();
 
@@ -54,8 +55,13 @@ export function createWeaponMesh(
   const isHeavySR = weaponId === 'amr' || weaponId === 'awm';
 
   const metalDark = stdMat(w.barrelColor, 0.36, 0.72);
+  pbrMaterials.bindPBR(metalDark, 'gunmetal', { repeatX: 2, repeatY: 2, normalScale: 0.45, tintColor: w.barrelColor, roughness: 0.42, metalness: 0.74 });
   const receiverMat = stdMat(w.colorAccent, isWood ? 0.65 : 0.42, isWood ? 0.08 : 0.48);
-  const woodMat = stdMat('#78421b', 0.78, 0.05);
+  if (!isWood && !isSciFi) {
+    pbrMaterials.bindPBR(receiverMat, 'gunmetal', { repeatX: 2, repeatY: 2, normalScale: 0.38, tintColor: w.colorAccent, roughness: 0.45, metalness: 0.55 });
+  }
+  const woodMat = stdMat('#8b4e23', 0.78, 0.05);
+  pbrMaterials.bindPBR(woodMat, 'wood', { repeatX: 1, repeatY: 1, normalScale: 0.6, tintColor: '#a16207', roughness: 0.80, metalness: 0.05 });
   const polymerMat = stdMat('#1f2937', 0.68, 0.15);
   const glowCyan = stdMat('#38bdf8', 0.2, 0.5, '#0ea5e9', 1.2);
   const railMat = stdMat('#334155', 0.4, 0.65);
@@ -262,13 +268,7 @@ export function createLootModel(item: LootItem): THREE.Group {
       break;
     }
     case 'ammo': {
-      const bandColor =
-        item.ammoType === '5.56' ? '#22c55e' :
-        item.ammoType === '7.62' ? '#d97706' :
-        item.ammoType === '9mm' ? '#3b82f6' :
-        item.ammoType === '12G' ? '#ef4444' :
-        item.ammoType === '.300' ? '#10b981' :
-        item.ammoType === '.50BMG' ? '#be123c' : '#06b6d4';
+      const bandColor = item.ammoType ? AMMO_DISPLAY[item.ammoType].color : '#22c55e';
       const boxMat = item.ammoType === 'ENERGY'
         ? stdMat('#0e7490', 0.28, 0.6, '#22d3ee', 0.75)
         : stdMat('#3f4d36', 0.7, 0.25);

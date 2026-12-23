@@ -1,4 +1,4 @@
-import { AmmoType, WEAPONS } from '../data/weapons';
+import { AMMO_DISPLAY, AmmoType, WEAPONS } from '../data/weapons';
 import {
   ACTIVE_CHIPS,
   ActiveChipId,
@@ -743,7 +743,7 @@ export class AISystem {
           label: `${at} 弹药`,
           subLabel: `×${amt}`,
           position: { ...pos },
-          color: '#fbbf24',
+          color: AMMO_DISPLAY[at].color,
           rarity: 'common',
           ammoType: at,
           amount: amt

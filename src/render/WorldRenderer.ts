@@ -9,12 +9,10 @@ import { AirdropCrate, CargoPlaneState, DeployedShield } from '../innovation/Inn
 import { Projectile } from '../combat/BallisticsSystem';
 import { ThrownProjectile } from '../combat/ThrowableSystem';
 import {
-  createBiomeGroundTexture,
-  createBuildingWallTexture,
-  createContainerTexture,
   createHexShieldTexture,
   createSignboardTexture
 } from './ProceduralTextures';
+import { pbrMaterials, PBRSetName } from './PBRMaterialLibrary';
 import { createLootModel } from './AssetLibrary';
 import { createSoldierRig, SoldierRig } from './CharacterAndWeaponRenderer';
 import { WeatherVisualParams } from '../world/WeatherSystem';
@@ -205,12 +203,24 @@ export class WorldRenderer {
     geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
     geo.computeVertexNormals();
 
-    const terrainTex = createBiomeGroundTexture(config.id);
+    const biomePbr: Record<MapConfig['id'], PBRSetName> = {
+      emerald_isle: 'grass',
+      crimson_mesa: 'sand',
+      aurora_tundra: 'snow',
+      training_range: 'concrete'
+    };
+    const terrainRep = config.id === 'training_range' ? 42 : 140;
     const terrainMat = new THREE.MeshStandardMaterial({
       vertexColors: true,
-      map: terrainTex,
-      roughness: 0.92,
-      metalness: 0.03
+      roughness: 0.94,
+      metalness: 0.02
+    });
+    pbrMaterials.bindPBR(terrainMat, biomePbr[config.id], {
+      repeatX: terrainRep,
+      repeatY: terrainRep,
+      normalScale: 0.85,
+      roughness: 0.94,
+      metalness: 0.02
     });
     const terrainMesh = new THREE.Mesh(geo, terrainMat);
     terrainMesh.receiveShadow = true;
@@ -247,18 +257,39 @@ export class WorldRenderer {
     const dummy = new THREE.Object3D();
     for (const [key, list] of colorBuckets.entries()) {
       const [col, kind, penFlag] = key.split('|');
-      let mapTex: THREE.Texture | undefined;
-      if (kind === 'container') mapTex = createContainerTexture(col);
-      else if (kind === 'wall' || kind === 'cover') mapTex = createBuildingWallTexture(col);
+      const cLower = col.toLowerCase();
+      const isGlass = penFlag === 'p' && cLower === '#0284c7';
+      const isBrick = ['#991b1b', '#b91c1c', '#7c2d12', '#9a3412', '#a16207', '#b45309', '#c2410c', '#92400e'].includes(cLower);
+      const isWood = ['#78350f', '#713f12', '#854d0e', '#5c4033', '#6b4423'].includes(cLower);
+      let pbrSet: PBRSetName | null = null;
+      let repX = 1;
+      let repY = 1;
+      let nScale = 0.65;
+      if (!isGlass) {
+        if (kind === 'container') { pbrSet = 'metal'; repX = 1; repY = 1; nScale = 0.72; }
+        else if (kind === 'bridge') { pbrSet = 'asphalt'; repX = 2; repY = 10; nScale = 0.65; }
+        else if (isWood) { pbrSet = 'wood'; repX = 1; repY = 1; nScale = 0.7; }
+        else if (isBrick) { pbrSet = 'brick'; repX = 2; repY = 1; nScale = 0.78; }
+        else if (kind === 'wall' || kind === 'cover' || kind === 'floor' || kind === 'stair' || kind === 'ramp') {
+          pbrSet = 'concrete'; repX = 2; repY = 1; nScale = 0.55;
+        }
+      }
 
       const mat = new THREE.MeshStandardMaterial({
-        color: mapTex ? '#ffffff' : col,
-        map: mapTex,
-        roughness: kind === 'container' ? 0.55 : kind === 'stair' ? 0.78 : col === '#0284c7' ? 0.25 : 0.85,
-        metalness: kind === 'container' ? 0.35 : kind === 'stair' ? 0.12 : 0.08,
-        transparent: penFlag === 'p' && col === '#0284c7',
-        opacity: penFlag === 'p' && col === '#0284c7' ? 0.55 : 1.0
+        color: col,
+        roughness: kind === 'container' ? 0.48 : kind === 'stair' ? 0.80 : isGlass ? 0.22 : 0.86,
+        metalness: kind === 'container' ? 0.45 : kind === 'stair' ? 0.12 : isGlass ? 0.2 : 0.06,
+        transparent: isGlass,
+        opacity: isGlass ? 0.52 : 1.0
       });
+      if (pbrSet) {
+        pbrMaterials.bindPBR(mat, pbrSet, {
+          repeatX: repX,
+          repeatY: repY,
+          normalScale: nScale,
+          tintColor: col
+        });
+      }
       const im = new THREE.InstancedMesh(unitBox, mat, list.length);
       im.castShadow = kind !== 'floor' && kind !== 'bridge';
       im.receiveShadow = true;
@@ -295,6 +326,7 @@ export class WorldRenderer {
     if (data.trees.length > 0) {
       const trunkGeo = new THREE.CylinderGeometry(0.26, 0.40, 4.2, 7);
       const trunkMat = new THREE.MeshStandardMaterial({ color: config.treeTrunkColor, roughness: 0.92 });
+      pbrMaterials.bindPBR(trunkMat, 'wood', { repeatX: 1, repeatY: 2, normalScale: 0.75, tintColor: config.treeTrunkColor });
       const trunkIM = new THREE.InstancedMesh(trunkGeo, trunkMat, data.trees.length);
 
       const c1Geo = config.id === 'aurora_tundra'
@@ -363,6 +395,7 @@ export class WorldRenderer {
     if (data.rocks.length > 0) {
       const rGeo = new THREE.DodecahedronGeometry(0.56, 1);
       const rMat = new THREE.MeshStandardMaterial({ color: config.cliffColor, roughness: 0.94 });
+      pbrMaterials.bindPBR(rMat, 'rock', { repeatX: 2, repeatY: 2, normalScale: 0.95, tintColor: config.cliffColor });
       const rIM = new THREE.InstancedMesh(rGeo, rMat, data.rocks.length);
       data.rocks.forEach((rk, i) => {
         dummy.position.set(rk.x, rk.y + rk.sy * 0.35, rk.z);

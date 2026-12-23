@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { AIAgent } from '../ai/AISystem';
 import { Stance, WeaponAttachments } from '../core/types';
 import { createWeaponMesh } from './AssetLibrary';
@@ -13,6 +15,240 @@ export interface SoldierRig {
   rightLeg: THREE.Mesh;
   gun: THREE.Mesh;
   chute: THREE.Mesh;
+  // Upgraded rigged GLTF fields (optional while fallback placeholder is active)
+  isRigged?: boolean;
+  gltfModel?: THREE.Object3D;
+  mixer?: THREE.AnimationMixer;
+  actions?: {
+    idle?: THREE.AnimationAction;
+    walk?: THREE.AnimationAction;
+    run?: THREE.AnimationAction;
+  };
+  currentAction?: 'idle' | 'walk' | 'run';
+  spine1?: THREE.Object3D | null;
+  spine2?: THREE.Object3D | null;
+  neckBone?: THREE.Object3D | null;
+  headBone?: THREE.Object3D | null;
+  rightHandBone?: THREE.Object3D | null;
+  attachedGun?: THREE.Group | null;
+  attachedGunId?: string | null;
+  attachedHelmet?: THREE.Mesh | null;
+  attachedHelmetTier?: number;
+  factionColor: string;
+  helmetColor: string;
+  chuteColor: string;
+  animMaterials?: THREE.MeshStandardMaterial[];
+  origTintColors?: THREE.Color[];
+  lastSpeed?: number;
+}
+
+interface SoldierTemplate {
+  scene: THREE.Object3D;
+  animations: THREE.AnimationClip[];
+  scaleFactor: number;
+  footOffsetY: number;
+}
+
+let cachedTemplate: SoldierTemplate | null = null;
+let templatePromise: Promise<SoldierTemplate | null> | null = null;
+const templateListeners = new Set<(tpl: SoldierTemplate) => void>();
+
+function findBone(root: THREE.Object3D, suffix: string): THREE.Object3D | null {
+  const target = suffix.toLowerCase();
+  let found: THREE.Object3D | null = null;
+  root.traverse(obj => {
+    if (found) return;
+    const clean = obj.name.replace(/[:_\s-]/g, '').toLowerCase();
+    if (clean.endsWith(target)) found = obj;
+  });
+  return found;
+}
+
+export function loadSoldierTemplate(): Promise<SoldierTemplate | null> {
+  if (cachedTemplate) return Promise.resolve(cachedTemplate);
+  if (templatePromise) return templatePromise;
+  if (typeof window === 'undefined') return Promise.resolve(null);
+
+  const loader = new GLTFLoader();
+  templatePromise = loader
+    .loadAsync('/models/Soldier.glb')
+    .then(gltf => {
+      const root = gltf.scene;
+      // Ensure accurate PBR color spaces and shadow flags on source meshes
+      root.traverse(obj => {
+        if ((obj as THREE.Mesh).isMesh) {
+          const m = obj as THREE.Mesh;
+          m.castShadow = true;
+          m.receiveShadow = true;
+          const mats = Array.isArray(m.material) ? m.material : [m.material];
+          for (const mat of mats) {
+            const std = mat as THREE.MeshStandardMaterial;
+            if (std.map) { std.map.colorSpace = THREE.SRGBColorSpace; std.map.needsUpdate = true; }
+            if (std.normalMap) { std.normalMap.colorSpace = THREE.NoColorSpace; std.normalMap.needsUpdate = true; }
+            if (std.roughnessMap) { std.roughnessMap.colorSpace = THREE.NoColorSpace; std.roughnessMap.needsUpdate = true; }
+            if (std.metalnessMap) { std.metalnessMap.colorSpace = THREE.NoColorSpace; std.metalnessMap.needsUpdate = true; }
+          }
+        }
+      });
+
+      // Normalize height to 1.78m and seat feet strictly on y = 0
+      root.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(root);
+      const size = new THREE.Vector3();
+      box.getSize(size);
+      const scaleFactor = size.y > 0.01 ? 1.78 / size.y : 1.0;
+      const footOffsetY = -box.min.y * scaleFactor;
+
+      const tpl: SoldierTemplate = {
+        scene: root,
+        animations: gltf.animations ?? [],
+        scaleFactor,
+        footOffsetY
+      };
+      cachedTemplate = tpl;
+      for (const cb of templateListeners) cb(tpl);
+      return tpl;
+    })
+    .catch(() => {
+      templatePromise = null;
+      return null;
+    });
+  return templatePromise;
+}
+
+export function isSoldierModelReady(): boolean {
+  return cachedTemplate !== null;
+}
+
+function createPlaceholderParts(rig: SoldierRig): void {
+  const skinMat = new THREE.MeshStandardMaterial({ color: '#f1c27d', roughness: 0.78 });
+  const suitMat = new THREE.MeshStandardMaterial({ color: rig.factionColor, roughness: 0.76 });
+  const vestMat = new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.62 });
+
+  const torso = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.68, 0.32), vestMat);
+  torso.position.y = 0.34;
+  torso.castShadow = true;
+  rig.upperBody.add(torso);
+
+  const armMat = new THREE.MeshStandardMaterial({ color: rig.factionColor, roughness: 0.74 });
+  const leftArm = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.48, 0.16), armMat);
+  leftArm.position.set(-0.36, 0.42, -0.06);
+  leftArm.rotation.x = 0.45;
+  const rightArm = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.48, 0.16), armMat);
+  rightArm.position.set(0.36, 0.42, -0.14);
+  rightArm.rotation.x = 0.85;
+  rig.upperBody.add(leftArm, rightArm);
+
+  const backpack = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.45, 0.22), new THREE.MeshStandardMaterial({ color: '#475569', roughness: 0.78 }));
+  backpack.position.set(0, 0.35, 0.24);
+  backpack.castShadow = true;
+  rig.upperBody.add(backpack);
+
+  rig.head.material = skinMat;
+  rig.head.position.y = 0.82;
+  rig.upperBody.add(rig.head);
+
+  rig.helmet.material = new THREE.MeshStandardMaterial({ color: rig.helmetColor, roughness: 0.42, metalness: 0.4 });
+  rig.helmet.position.y = 0.89;
+  rig.helmet.castShadow = true;
+  rig.upperBody.add(rig.helmet);
+
+  rig.gun.material = new THREE.MeshStandardMaterial({ color: '#0f172a', metalness: 0.6, roughness: 0.35 });
+  rig.gun.position.set(0.32, 0.38, -0.38);
+  rig.upperBody.add(rig.gun);
+
+  rig.leftLeg.material = suitMat;
+  rig.leftLeg.position.set(-0.15, 0.42, 0);
+  rig.leftLeg.castShadow = true;
+  rig.rightLeg.material = suitMat;
+  rig.rightLeg.position.set(0.15, 0.42, 0);
+  rig.rightLeg.castShadow = true;
+  rig.bodyPivot.add(rig.leftLeg, rig.rightLeg);
+}
+
+function attachRiggedModelToRig(rig: SoldierRig, tpl: SoldierTemplate): void {
+  if (rig.isRigged) return;
+  rig.bodyPivot.clear();
+
+  const clone = SkeletonUtils.clone(tpl.scene);
+  clone.scale.setScalar(tpl.scaleFactor);
+  clone.position.set(0, tpl.footOffsetY, 0);
+  // Soldier.glb faces -Z natively in Three.js example (check orientation)
+  clone.rotation.set(0, 0, 0);
+
+  const tint = new THREE.Color(rig.factionColor);
+  const animMaterials: THREE.MeshStandardMaterial[] = [];
+  const origTintColors: THREE.Color[] = [];
+
+  clone.traverse(obj => {
+    if ((obj as THREE.Mesh).isMesh) {
+      const mesh = obj as THREE.Mesh;
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      const isVisor = mesh.name.toLowerCase().includes('visor');
+      if (Array.isArray(mesh.material)) {
+        mesh.material = mesh.material.map(m => m.clone());
+      } else {
+        mesh.material = mesh.material.clone();
+      }
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const rawMat of mats) {
+        const mat = rawMat as THREE.MeshStandardMaterial;
+        if (mat.color) {
+          if (isVisor) {
+            mat.color.copy(tint).lerp(new THREE.Color('#38bdf8'), 0.4);
+            mat.metalness = 0.85;
+            mat.roughness = 0.18;
+          } else {
+            // Subtle faction tint blending preserves detailed armor textures while making friend/foe instantly legible
+            mat.color.set('#ffffff').lerp(tint, 0.42);
+            mat.roughness = Math.max(0.45, mat.roughness ?? 0.65);
+          }
+          animMaterials.push(mat);
+          origTintColors.push(mat.color.clone());
+        }
+      }
+    }
+  });
+
+  const mixer = new THREE.AnimationMixer(clone);
+  const actions: SoldierRig['actions'] = {};
+  for (const clip of tpl.animations) {
+    const n = clip.name.toLowerCase();
+    if (n.includes('idle')) actions.idle = mixer.clipAction(clip);
+    else if (n.includes('walk')) actions.walk = mixer.clipAction(clip);
+    else if (n.includes('run')) actions.run = mixer.clipAction(clip);
+  }
+  if (actions.idle) {
+    actions.idle.play();
+    rig.currentAction = 'idle';
+  }
+
+  rig.bodyPivot.add(clone);
+  rig.gltfModel = clone;
+  rig.mixer = mixer;
+  rig.actions = actions;
+  rig.animMaterials = animMaterials;
+  rig.origTintColors = origTintColors;
+  rig.spine1 = findBone(clone, 'mixamorigSpine1') ?? findBone(clone, 'Spine1');
+  rig.spine2 = findBone(clone, 'mixamorigSpine2') ?? findBone(clone, 'Spine2');
+  rig.neckBone = findBone(clone, 'mixamorigNeck') ?? findBone(clone, 'Neck');
+  rig.headBone = findBone(clone, 'mixamorigHead') ?? findBone(clone, 'Head');
+  rig.rightHandBone = findBone(clone, 'mixamorigRightHand') ?? findBone(clone, 'RightHand');
+  rig.isRigged = true;
+
+  // Attach tactical helmet shell on Head bone (subtle colored rim/cap matching tier)
+  if (rig.headBone) {
+    const hMesh = new THREE.Mesh(
+      new THREE.SphereGeometry(13.5, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.56),
+      new THREE.MeshStandardMaterial({ color: rig.helmetColor, roughness: 0.42, metalness: 0.45 })
+    );
+    hMesh.position.set(0, 7.5, -1.0);
+    hMesh.visible = false;
+    rig.headBone.add(hMesh);
+    rig.attachedHelmet = hMesh;
+    rig.attachedHelmetTier = 0;
+  }
 }
 
 export function createSoldierRig(colorHex: string, helmetColor = '#334155', chuteColor = '#f8fafc'): SoldierRig {
@@ -24,65 +260,11 @@ export function createSoldierRig(colorHex: string, helmetColor = '#334155', chut
   upperBody.position.y = 0.88;
   bodyPivot.add(upperBody);
 
-  const skinMat = new THREE.MeshStandardMaterial({ color: '#f1c27d', roughness: 0.78 });
-  const suitMat = new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.76 });
-  const vestMat = new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.62 });
-
-  const torso = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.68, 0.32), vestMat);
-  torso.position.y = 0.34;
-  torso.castShadow = true;
-  upperBody.add(torso);
-
-  // Chest tactical mag pouches & shoulder pauldrons
-  const pouchMat = new THREE.MeshStandardMaterial({ color: '#334155', roughness: 0.72 });
-  for (const px of [-0.14, 0, 0.14]) {
-    const p = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.16, 0.08), pouchMat);
-    p.position.set(px, 0.24, -0.18);
-    upperBody.add(p);
-  }
-  const armMat = new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.74 });
-  const leftArm = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.48, 0.16), armMat);
-  leftArm.position.set(-0.36, 0.42, -0.06);
-  leftArm.rotation.x = 0.45;
-  const rightArm = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.48, 0.16), armMat);
-  rightArm.position.set(0.36, 0.42, -0.14);
-  rightArm.rotation.x = 0.85;
-  upperBody.add(leftArm, rightArm);
-
-  const backpack = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.45, 0.22), new THREE.MeshStandardMaterial({ color: '#475569', roughness: 0.78 }));
-  backpack.position.set(0, 0.35, 0.24);
-  backpack.castShadow = true;
-  upperBody.add(backpack);
-
-  const head = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.32, 0.32), skinMat);
-  head.position.y = 0.82;
-  upperBody.add(head);
-
-  const helmet = new THREE.Mesh(
-    new THREE.SphereGeometry(0.22, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.65),
-    new THREE.MeshStandardMaterial({ color: helmetColor, roughness: 0.42, metalness: 0.4 })
-  );
-  helmet.position.y = 0.89;
-  helmet.castShadow = true;
-  const nvgMount = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.08, 0.06), new THREE.MeshStandardMaterial({ color: '#0f172a', metalness: 0.8 }));
-  nvgMount.position.set(0, 0.96, -0.20);
-  upperBody.add(helmet, nvgMount);
-
-  const gun = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.12, 0.86), new THREE.MeshStandardMaterial({ color: '#0f172a', metalness: 0.6, roughness: 0.35 }));
-  gun.position.set(0.32, 0.38, -0.38);
-  upperBody.add(gun);
-
-  const leftLeg = new THREE.Mesh(new THREE.BoxGeometry(0.21, 0.85, 0.23), suitMat);
-  leftLeg.position.set(-0.15, 0.42, 0);
-  leftLeg.castShadow = true;
-  const rightLeg = new THREE.Mesh(new THREE.BoxGeometry(0.21, 0.85, 0.23), suitMat);
-  rightLeg.position.set(0.15, 0.42, 0);
-  rightLeg.castShadow = true;
-  const kneeMat = new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.6 });
-  const lk = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.14, 0.06), kneeMat);
-  lk.position.set(0, 0.02, -0.12); leftLeg.add(lk);
-  const rk = lk.clone(); rightLeg.add(rk);
-  bodyPivot.add(leftLeg, rightLeg);
+  const head = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.32, 0.32));
+  const helmet = new THREE.Mesh(new THREE.SphereGeometry(0.22, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.65));
+  const leftLeg = new THREE.Mesh(new THREE.BoxGeometry(0.21, 0.85, 0.23));
+  const rightLeg = new THREE.Mesh(new THREE.BoxGeometry(0.21, 0.85, 0.23));
+  const gun = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.12, 0.86));
 
   const chute = new THREE.Mesh(
     new THREE.SphereGeometry(2.6, 12, 7, 0, Math.PI * 2, 0, Math.PI * 0.5),
@@ -92,12 +274,161 @@ export function createSoldierRig(colorHex: string, helmetColor = '#334155', chut
   chute.visible = false;
   root.add(chute);
 
-  return { root, bodyPivot, upperBody, head, helmet, leftLeg, rightLeg, gun, chute };
+  const rig: SoldierRig = {
+    root,
+    bodyPivot,
+    upperBody,
+    head,
+    helmet,
+    leftLeg,
+    rightLeg,
+    gun,
+    chute,
+    factionColor: colorHex,
+    helmetColor,
+    chuteColor,
+    isRigged: false
+  };
+
+  if (cachedTemplate) {
+    attachRiggedModelToRig(rig, cachedTemplate);
+  } else {
+    createPlaceholderParts(rig);
+    void loadSoldierTemplate().then(tpl => {
+      if (tpl && !rig.isRigged) attachRiggedModelToRig(rig, tpl);
+    });
+  }
+
+  return rig;
 }
 
-export function animateSoldierRig(rig: SoldierRig, stance: Stance, lean: number, walkPhase: number, parachuting: boolean, freefalling = false, camo = false): void {
+function updateAttachedWeaponAndHelmet(rig: SoldierRig, weaponId: string | null | undefined, helmetTier = 0, showGun = true): void {
+  if (!rig.isRigged) {
+    rig.gun.visible = showGun && Boolean(weaponId);
+    return;
+  }
+
+  // Right-hand bone weapon attachment
+  if (rig.rightHandBone) {
+    const wantId = showGun && weaponId ? weaponId : null;
+    if (wantId !== rig.attachedGunId) {
+      if (rig.attachedGun) {
+        rig.rightHandBone.remove(rig.attachedGun);
+        rig.attachedGun = null;
+      }
+      rig.attachedGunId = wantId;
+      if (wantId) {
+        const wMesh = createWeaponMesh(wantId);
+        // Scale up for Mixamo cm-space bone hierarchy (model itself is scaled by ~0.01)
+        const invScale = rig.gltfModel && rig.gltfModel.scale.x > 0.0001 ? 1 / rig.gltfModel.scale.x : 1.0;
+        wMesh.scale.setScalar(invScale * 0.92);
+        wMesh.position.set(0, 4.0, 2.0);
+        wMesh.rotation.set(Math.PI * 0.45, 0, Math.PI * 0.5);
+        rig.rightHandBone.add(wMesh);
+        rig.attachedGun = wMesh;
+      }
+    }
+    if (rig.attachedGun) rig.attachedGun.visible = Boolean(wantId);
+  }
+
+  // Tiered helmet color cue on Head bone
+  if (rig.attachedHelmet && rig.attachedHelmetTier !== helmetTier) {
+    rig.attachedHelmetTier = helmetTier;
+    rig.attachedHelmet.visible = helmetTier > 0;
+    const mat = rig.attachedHelmet.material as THREE.MeshStandardMaterial;
+    mat.color.set(helmetTier === 3 ? '#f59e0b' : helmetTier === 2 ? '#38bdf8' : '#64748b');
+  }
+}
+
+function transitionAction(rig: SoldierRig, next: 'idle' | 'walk' | 'run'): void {
+  if (!rig.actions || rig.currentAction === next) return;
+  const from = rig.currentAction ? rig.actions[rig.currentAction] : undefined;
+  const to = rig.actions[next];
+  if (!to) return;
+  if (from) from.fadeOut(0.18);
+  to.reset().fadeIn(0.18).play();
+  rig.currentAction = next;
+}
+
+export function animateSoldierRig(
+  rig: SoldierRig,
+  stance: Stance,
+  lean: number,
+  walkPhase: number,
+  parachuting: boolean,
+  freefalling = false,
+  camo = false,
+  dt = 0.016,
+  moveSpeed = 0,
+  weaponId: string | null = null,
+  helmetTier = 0,
+  updateMixer = true
+): void {
   rig.chute.visible = parachuting;
 
+  if (rig.isRigged && rig.mixer && rig.animMaterials) {
+    // Optical camo translucency on rigged Soldier.glb materials
+    for (let i = 0; i < rig.animMaterials.length; i++) {
+      const mat = rig.animMaterials[i];
+      if (camo) {
+        mat.transparent = true;
+        mat.opacity = 0.24;
+        mat.emissive.set('#a855f7');
+        mat.emissiveIntensity = 0.55;
+      } else {
+        mat.transparent = false;
+        mat.opacity = 1.0;
+        mat.emissive.set('#000000');
+        mat.emissiveIntensity = 0;
+      }
+    }
+
+    // Drive Idle / Walk / Run clips based on real horizontal velocity
+    if (freefalling || parachuting) {
+      transitionAction(rig, 'idle');
+    } else if (moveSpeed > 5.2) {
+      transitionAction(rig, 'run');
+    } else if (moveSpeed > 0.35) {
+      transitionAction(rig, 'walk');
+    } else {
+      transitionAction(rig, 'idle');
+    }
+    if (updateMixer) {
+      rig.mixer.update(Math.min(0.05, Math.max(0, dt)));
+    }
+
+    // Strict YXZ child bodyPivot rotations (never flips root!)
+    if (freefalling) {
+      rig.bodyPivot.rotation.set(-Math.PI * 0.42, 0, 0);
+      rig.bodyPivot.position.set(0, 0.52, 0.45);
+      rig.bodyPivot.scale.set(1, 1, 1);
+      if (rig.spine1) rig.spine1.rotation.z = 0;
+      if (rig.neckBone) rig.neckBone.rotation.x = 0.55;
+    } else if (stance === 'prone') {
+      rig.bodyPivot.rotation.set(-Math.PI / 2 + 0.08, 0, 0);
+      rig.bodyPivot.position.set(0, 0.22, 0.72);
+      rig.bodyPivot.scale.set(1, 1, 1);
+      if (rig.spine1) rig.spine1.rotation.z = -lean * 0.22;
+      if (rig.neckBone) rig.neckBone.rotation.x = Math.PI * 0.34;
+    } else if (stance === 'crouch') {
+      rig.bodyPivot.rotation.set(0, 0, 0);
+      rig.bodyPivot.position.set(0, -0.04, 0);
+      rig.bodyPivot.scale.set(1, 0.72, 1);
+      if (rig.spine1) rig.spine1.rotation.z = -lean * 0.32;
+      if (rig.neckBone) rig.neckBone.rotation.x = 0;
+    } else {
+      rig.bodyPivot.rotation.set(0, 0, 0);
+      rig.bodyPivot.position.set(0, 0, 0);
+      rig.bodyPivot.scale.set(1, 1, 1);
+      if (rig.spine1) rig.spine1.rotation.z = -lean * 0.32;
+      if (rig.neckBone) rig.neckBone.rotation.x = 0;
+    }
+
+    updateAttachedWeaponAndHelmet(rig, weaponId, helmetTier, !parachuting && !freefalling);
+    return;
+  }
+
+  // Fallback geometric placeholder animation
   rig.root.traverse(obj => {
     if ((obj as THREE.Mesh).isMesh && obj !== rig.chute) {
       const mat = (obj as THREE.Mesh).material as THREE.MeshStandardMaterial;
@@ -120,7 +451,6 @@ export function animateSoldierRig(rig: SoldierRig, stance: Stance, lean: number,
   });
 
   if (freefalling) {
-    // Belly-down forward skydive pose (-Z is forward, +Y is up)
     rig.bodyPivot.rotation.x = -Math.PI * 0.42;
     rig.bodyPivot.position.set(0, 0.45, 0.35);
     rig.upperBody.position.y = 0.88;
@@ -133,8 +463,6 @@ export function animateSoldierRig(rig: SoldierRig, stance: Stance, lean: number,
     rig.leftLeg.rotation.z = -0.14;
     rig.rightLeg.rotation.z = 0.14;
   } else if (stance === 'prone') {
-    // True face-down prone pose: rotate -90 deg around local X so chest (-Z) faces ground (-Y),
-    // back & backpack (+Z) face sky (+Y), head (+Y) points forward (-Z) and looks ahead!
     rig.bodyPivot.rotation.x = -Math.PI / 2 + 0.08;
     rig.bodyPivot.position.set(0, 0.24, 0.68);
     rig.upperBody.position.y = 0.86;
@@ -186,12 +514,15 @@ export function animateSoldierRig(rig: SoldierRig, stance: Stance, lean: number,
     rig.leftLeg.rotation.z = 0;
     rig.rightLeg.rotation.z = 0;
   }
+  updateAttachedWeaponAndHelmet(rig, weaponId, helmetTier, !parachuting && !freefalling);
 }
 
 export class ViewmodelAndCharacterRenderer {
   public readonly playerRig: SoldierRig;
   private aiRigs = new Map<string, SoldierRig>();
+  private aiPrevPos = new Map<string, { x: number; z: number }>();
   private entityGroup = new THREE.Group();
+  private frameIdx = 0;
 
   public readonly vmAnchor = new THREE.Group();
   public readonly vmGroup = new THREE.Group();
@@ -202,7 +533,6 @@ export class ViewmodelAndCharacterRenderer {
   private lastCamoState = false;
   private flashTimer = 0;
 
-  // Holographic translucent cloak material for FPP optical camo!
   private camoMaterial = new THREE.MeshBasicMaterial({
     color: '#c084fc',
     transparent: true,
@@ -248,6 +578,10 @@ export class ViewmodelAndCharacterRenderer {
     this.vmAnchor.add(this.vmGroup);
     this.vmGroup.add(this.vmFlash, this.vmGrenade);
     camera.add(this.vmAnchor);
+  }
+
+  public preloadSoldierModel(): Promise<boolean> {
+    return loadSoldierTemplate().then(tpl => Boolean(tpl));
   }
 
   public triggerMuzzleFlash(color = '#fef08a'): void {
@@ -308,11 +642,10 @@ export class ViewmodelAndCharacterRenderer {
       this.vmWeaponRoot = createWeaponMesh(params.weaponId, params.attachments, true);
       this.vmGroup.add(this.vmWeaponRoot);
       this.currentSignature = sig;
-      this.lastCamoState = false; // re-apply cloak if active!
+      this.lastCamoState = false;
     }
     this.vmWeaponRoot.visible = true;
 
-    // OPTICAL CAMO FPP TRANSLUCENT HOLOGRAPHIC SHIMMER!
     if (params.camoActive) {
       this.camoMaterial.opacity = 0.22 + Math.sin(params.time * 9) * 0.06;
     }
@@ -331,7 +664,6 @@ export class ViewmodelAndCharacterRenderer {
     const bobY = params.isMoving ? Math.abs(Math.sin(params.bobPhase)) * (params.isAds ? 0.0018 : 0.013) : 0;
     const reloadTilt = params.reloadProgress > 0 ? Math.sin(params.reloadProgress * Math.PI) * 0.58 : 0;
 
-    // 4-phase physical bolt-action rifle & bolt handle cycling animation
     const bp = params.boltProgress ?? 0;
     let boltTiltZ = 0;
     let boltTiltX = 0;
@@ -362,7 +694,6 @@ export class ViewmodelAndCharacterRenderer {
       boltHandle.position.set(0.032, 0.032, 0.02);
     }
 
-    // Center the hollow red-dot window / open U-notch iron sights perfectly on the camera center axis!
     const scopeId = params.attachments?.scope ?? 'iron';
     const adsY = scopeId === 'reddot' ? -0.092 : -0.073;
 
@@ -378,8 +709,10 @@ export class ViewmodelAndCharacterRenderer {
     }
   }
 
-  public syncAIAgents(agents: AIAgent[], playerPos?: { x: number; z: number }): void {
+  public syncAIAgents(agents: AIAgent[], playerPos?: { x: number; z: number }, dt = 0.016): void {
+    this.frameIdx++;
     const seen = new Set<string>();
+    const safeDt = Math.max(0.001, dt);
     for (const a of agents) {
       if (!a.alive || a.inPlane || a.inVehicleId) continue;
       seen.add(a.id);
@@ -393,23 +726,40 @@ export class ViewmodelAndCharacterRenderer {
         this.entityGroup.add(rig.root);
         this.aiRigs.set(a.id, rig);
       }
-      if (playerPos) {
-        const d = Math.hypot(a.position.x - playerPos.x, a.position.z - playerPos.z);
-        if (d > 480) {
-          rig.root.visible = false;
-          continue;
-        }
+      const dist = playerPos ? Math.hypot(a.position.x - playerPos.x, a.position.z - playerPos.z) : 0;
+      if (playerPos && dist > 480) {
+        rig.root.visible = false;
+        this.aiPrevPos.set(a.id, { x: a.position.x, z: a.position.z });
+        continue;
       }
       rig.root.visible = true;
+      const prev = this.aiPrevPos.get(a.id);
+      const speed = prev ? Math.hypot(a.position.x - prev.x, a.position.z - prev.z) / safeDt : 0;
+      this.aiPrevPos.set(a.id, { x: a.position.x, z: a.position.z });
+
       rig.root.position.set(a.position.x, a.position.y, a.position.z);
       rig.root.rotation.y = a.yaw;
-      rig.gun.visible = Boolean(a.weaponId) && !a.isParachuting && a.state !== 'FREEFALL';
-      animateSoldierRig(rig, a.stance, a.lean, a.walkPhase, Boolean(a.isParachuting), a.state === 'FREEFALL', false);
+      const shouldTickMixer = dist < 160 || this.frameIdx % 3 === 0;
+      animateSoldierRig(
+        rig,
+        a.stance,
+        a.lean,
+        a.walkPhase,
+        Boolean(a.isParachuting),
+        a.state === 'FREEFALL',
+        false,
+        shouldTickMixer ? safeDt * (dist < 160 ? 1 : 3) : 0,
+        speed,
+        a.weaponId,
+        a.helmet.tier,
+        shouldTickMixer
+      );
     }
     for (const [id, rig] of this.aiRigs.entries()) {
       if (!seen.has(id)) {
         this.entityGroup.remove(rig.root);
         this.aiRigs.delete(id);
+        this.aiPrevPos.delete(id);
       }
     }
   }

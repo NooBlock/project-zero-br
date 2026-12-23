@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { MAP_LIST, MapConfig, MapId, MAPS } from '../data/maps';
-import { computeStanceRecoilModifiers, WEAPONS, WeaponSpec } from '../data/weapons';
+import { AMMO_DISPLAY, computeStanceRecoilModifiers, WEAPONS, WeaponSpec } from '../data/weapons';
+import { pbrMaterials } from '../render/PBRMaterialLibrary';
+import { computeCompassMarkerOffset } from '../core/MapCompassUtils';
 
 export function isBoltActionWeapon(spec: Pick<WeaponSpec, 'id' | 'category'>): boolean {
   return spec.category === 'SR' || spec.id === 'railx';
@@ -134,6 +136,7 @@ export class GameEngine {
   public isFreeLooking = false;
   public freeLookYawOffset = 0;
   public freeLookPitchOffset = 0;
+  public mapMarker: { x: number; z: number } | null = null;
   public playerAlive = true;
 
   // Vaulting
@@ -207,8 +210,9 @@ export class GameEngine {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(window.innerWidth, window.innerHeight);
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.toneMappingExposure = 1.02;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
@@ -216,23 +220,30 @@ export class GameEngine {
     this.camera = new THREE.PerspectiveCamera(76, window.innerWidth / window.innerHeight, 0.08, 4200);
     this.scene.add(this.camera);
 
-    // Lightweight procedural sky reflection environment for gleaming metal guns, scopes & vehicles
+    // Rich outdoor sky-dome PMREM environment for accurate PBR reflections on metal guns, scopes & vehicles
     try {
       const pmrem = new THREE.PMREMGenerator(this.renderer);
       const envScene = new THREE.Scene();
-      envScene.background = new THREE.Color('#93c5fd');
+      const skySphere = new THREE.Mesh(
+        new THREE.SphereGeometry(24, 16, 12),
+        new THREE.MeshBasicMaterial({ color: '#8abfe8', side: THREE.BackSide })
+      );
+      const horizonBand = new THREE.Mesh(
+        new THREE.CylinderGeometry(23, 23, 8, 16, 1, true),
+        new THREE.MeshBasicMaterial({ color: '#dbeafe', side: THREE.BackSide })
+      );
       const groundGlow = new THREE.Mesh(
-        new THREE.PlaneGeometry(40, 40),
-        new THREE.MeshBasicMaterial({ color: '#64748b', side: THREE.DoubleSide })
+        new THREE.PlaneGeometry(48, 48),
+        new THREE.MeshBasicMaterial({ color: '#5b665c', side: THREE.DoubleSide })
       );
       groundGlow.rotation.x = -Math.PI / 2;
       groundGlow.position.y = -4;
       const sunOrb = new THREE.Mesh(
-        new THREE.SphereGeometry(2.5, 12, 12),
-        new THREE.MeshBasicMaterial({ color: '#fffbeb' })
+        new THREE.SphereGeometry(2.8, 12, 12),
+        new THREE.MeshBasicMaterial({ color: '#fff7e0' })
       );
-      sunOrb.position.set(10, 12, 8);
-      envScene.add(groundGlow, sunOrb);
+      sunOrb.position.set(12, 14, 10);
+      envScene.add(skySphere, horizonBand, groundGlow, sunOrb);
       this.scene.environment = pmrem.fromScene(envScene).texture;
       pmrem.dispose();
     } catch {
@@ -243,6 +254,11 @@ export class GameEngine {
     this.charRenderer = new ViewmodelAndCharacterRenderer(this.scene, this.camera);
     this.espRenderer = new ESPRenderer(espCanvas);
     this.espRenderer.resize(window.innerWidth, window.innerHeight);
+
+    // Async preload local CC0 PBR material library & rigged Soldier.glb without blocking first frame
+    const maxAniso = this.renderer.capabilities.getMaxAnisotropy?.() ?? 8;
+    void pbrMaterials.preloadAll(maxAniso).then(() => this.onUIUpdate?.());
+    void this.charRenderer.preloadSoldierModel().then(() => this.onUIUpdate?.());
 
     this.wireCheatCallbacks();
     this.bindEvents();
@@ -391,6 +407,7 @@ export class GameEngine {
       this.isFreeLooking = false;
       this.freeLookYawOffset = 0;
       this.freeLookPitchOffset = 0;
+      this.mapMarker = null;
       this.vaulting = false;
       this.channel = null;
       this.fireCooldown = 0;
@@ -466,7 +483,26 @@ export class GameEngine {
     this.isFreeLooking = false;
     this.freeLookYawOffset = 0;
     this.freeLookPitchOffset = 0;
+    this.mapMarker = null;
     this.exitPointerLock();
+    this.onUIUpdate?.();
+  }
+
+  public setMapMarker(x: number, z: number): void {
+    const b = this.mapConfig.halfSize - 8;
+    const mx = Math.max(-b, Math.min(b, x));
+    const mz = Math.max(-b, Math.min(b, z));
+    this.mapMarker = { x: mx, z: mz };
+    const info = computeCompassMarkerOffset(this.playerPos, this.getCameraYaw(), this.mapMarker);
+    this.audio.playBeep(880, 0.06, 0.16);
+    this.showToast(`已标记战术点：${Math.round(info.markerBearingDeg)}° · ${Math.round(info.distance)}m`, 1.8);
+    this.onUIUpdate?.();
+  }
+
+  public clearMapMarker(): void {
+    if (!this.mapMarker) return;
+    this.mapMarker = null;
+    this.showToast('已清除战术标点', 1.2);
     this.onUIUpdate?.();
   }
 
@@ -612,7 +648,7 @@ export class GameEngine {
     };
     let item: LootItem;
     if (kind === 'ammo') {
-      item = { id: nextLootId('drop'), kind: 'ammo', label: `${key} 弹药`, subLabel: `×${taken}`, position: pos, color: '#fbbf24', rarity: 'common', ammoType: key as any, amount: taken };
+      item = { id: nextLootId('drop'), kind: 'ammo', label: `${key} 弹药`, subLabel: `×${taken}`, position: pos, color: AMMO_DISPLAY[key as keyof typeof AMMO_DISPLAY]?.color ?? '#22c55e', rarity: 'common', ammoType: key as any, amount: taken };
     } else if (kind === 'med') {
       const m = MEDS[key as MedId];
       item = { id: nextLootId('drop'), kind: 'med', label: m.name, subLabel: `×${taken}`, position: pos, color: m.color, rarity: 'common', medId: key as MedId, amount: taken };
@@ -684,7 +720,7 @@ export class GameEngine {
         const pos = this.getPlayerDropPosition(2.0);
         let item: LootItem;
         if (d.kind === 'ammo') {
-          item = { id: nextLootId('ovf'), kind: 'ammo', label: `${d.id} 弹药`, subLabel: `×${amt}`, position: pos, color: '#fbbf24', rarity: 'common', ammoType: d.id as any, amount: amt };
+          item = { id: nextLootId('ovf'), kind: 'ammo', label: `${d.id} 弹药`, subLabel: `×${amt}`, position: pos, color: AMMO_DISPLAY[d.id as keyof typeof AMMO_DISPLAY]?.color ?? '#22c55e', rarity: 'common', ammoType: d.id as any, amount: amt };
         } else if (d.kind === 'med') {
           const m = MEDS[d.id as MedId];
           item = { id: nextLootId('ovf'), kind: 'med', label: m.name, subLabel: `×${amt}`, position: pos, color: m.color, rarity: 'common', medId: d.id as MedId, amount: amt };
@@ -1207,7 +1243,7 @@ export class GameEngine {
     }
     const reloadDur = spec.reloadTime * this.inventory.getReloadMult(inst);
     this.channel = { kind: 'reload', label: `换弹 ${spec.shortName}...`, elapsed: 0, duration: reloadDur };
-    this.audio.playPinPull();
+    this.audio.playReload(spec.category);
   }
   private cycleFireMode(): void {
     const inst = this.inventory.getActiveWeapon();
@@ -1315,6 +1351,7 @@ export class GameEngine {
     if (this.inventory.throwables[tid] > 0) this.inventory.throwables[tid]--;
     const gravMult = this.innovation.getGravityMult(this.playerPos.x, this.playerPos.z);
     this.throwables.releaseThrow(this.getEyePosition(), this.getLookDirection(), 'player', '你', true, gravMult);
+    this.audio.playThrow();
     if (this.inventory.throwables[tid] <= 0) {
       this.inventory.handSlot = this.inventory.primary ? 'primary' : this.inventory.secondary ? 'secondary' : 'unarmed';
     }
@@ -2395,11 +2432,25 @@ export class GameEngine {
 
     const camoActive = this.innovation.camoActiveTimer > 0;
 
+    const moveSpeed = Math.hypot(this.playerVel.x, this.playerVel.z);
     this.charRenderer.playerRig.root.position.set(this.playerPos.x, this.playerPos.y, this.playerPos.z);
     this.charRenderer.playerRig.root.rotation.y = this.yaw;
-    animateSoldierRig(this.charRenderer.playerRig, this.stance, this.lean, this.bobPhase, this.isParachuting, this.isFreefalling, camoActive);
+    animateSoldierRig(
+      this.charRenderer.playerRig,
+      this.stance,
+      this.lean,
+      this.bobPhase,
+      this.isParachuting,
+      this.isFreefalling,
+      camoActive,
+      dt,
+      moveSpeed,
+      activeW?.weaponId ?? null,
+      this.inventory.helmet.tier,
+      true
+    );
 
-    const isMoving = Math.hypot(this.playerVel.x, this.playerVel.z) > 0.8 && this.grounded;
+    const isMoving = moveSpeed > 0.8 && this.grounded;
     const boltState = this.getBoltCycleState();
     this.charRenderer.updateViewmodel({
       dt, time: this.matchTime,
@@ -2417,7 +2468,7 @@ export class GameEngine {
       freeLookPitch: this.freeLookPitchOffset
     });
 
-    this.charRenderer.syncAIAgents(this.ai.agents, this.playerPos);
+    this.charRenderer.syncAIAgents(this.ai.agents, this.playerPos, dt);
 
     const arcPts = this.throwables.isAiming
       ? this.throwables.predictArc(eye, look, this.throwables.cookType, this.throwables.lowThrow, this.innovation.getGravityMult(this.playerPos.x, this.playerPos.z))

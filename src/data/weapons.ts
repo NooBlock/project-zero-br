@@ -56,12 +56,12 @@ export const AMMO_WEIGHT: Record<AmmoType, number> = {
 };
 
 export const AMMO_DISPLAY: Record<AmmoType, { label: string; color: string }> = {
-  '5.56': { label: '5.56mm', color: '#6ee7b7' },
-  '7.62': { label: '7.62mm', color: '#fbbf24' },
-  '9mm': { label: '9mm', color: '#93c5fd' },
-  '12G': { label: '12G', color: '#f87171' },
-  '.300': { label: '.300 马格南', color: '#34d399' },
-  '.50BMG': { label: '.50 BMG', color: '#fb7185' },
+  '5.56': { label: '5.56mm', color: '#22c55e' },
+  '7.62': { label: '7.62mm', color: '#f97316' },
+  '9mm': { label: '9mm', color: '#facc15' },
+  '12G': { label: '12G', color: '#ef4444' },
+  '.300': { label: '.300 马格南', color: '#14b8a6' },
+  '.50BMG': { label: '.50 BMG', color: '#c084fc' },
   'ENERGY': { label: '能量电池', color: '#38bdf8' }
 };
 

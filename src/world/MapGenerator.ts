@@ -1,5 +1,5 @@
 import { MapConfig, POIConfig } from '../data/maps';
-import { WORLD_WEAPON_IDS, WEAPONS, AIRDROP_WEAPON_IDS } from '../data/weapons';
+import { AMMO_DISPLAY, WORLD_WEAPON_IDS, WEAPONS, AIRDROP_WEAPON_IDS } from '../data/weapons';
 import { ActiveChipId, GripId, HELMETS, MagId, MedId, MuzzleId, PassiveChipId, ScopeId, ThrowableId, UtilityId, VESTS } from '../data/items';
 import { LootItem, SteelTarget, TrainingDummy, Vec3 } from '../core/types';
 import { ColliderBox, SpatialCollision } from './SpatialCollision';
@@ -132,7 +132,7 @@ export function generateAirdropContents(pos: Vec3, rngSeed = Math.floor(Math.ran
   const passiveChips: PassiveChipId[] = ['grav_boots', 'bounty_chip'];
   return [
     createWeaponLoot(wId, pos),
-    { id: nextLootId('ammo'), kind: 'ammo', label: `${w.ammoType} 弹药`, subLabel: `×${ammoAmt}`, position: { ...pos }, color: '#fbbf24', rarity: 'mythic', ammoType: w.ammoType, amount: ammoAmt },
+    { id: nextLootId('ammo'), kind: 'ammo', label: `${w.ammoType} 弹药`, subLabel: `×${ammoAmt}`, position: { ...pos }, color: AMMO_DISPLAY[w.ammoType].color, rarity: 'mythic', ammoType: w.ammoType, amount: ammoAmt },
     { id: nextLootId('helm'), kind: 'helmet', label: '3级特种盔', position: { ...pos }, color: '#fbbf24', rarity: 'epic', tier: 3 },
     { id: nextLootId('vest'), kind: 'vest', label: '3级防弹衣', position: { ...pos }, color: '#fbbf24', rarity: 'epic', tier: 3 },
     { id: nextLootId('scope'), kind: 'scope', label: rng.next() < 0.4 ? '8倍镜' : rng.next() < 0.65 ? '6倍镜' : '4倍镜', position: { ...pos }, color: '#38bdf8', rarity: 'epic', scopeId: rng.next() < 0.4 ? 'scope8x' : rng.next() < 0.65 ? 'scope6x' : 'scope4x' },
@@ -1247,7 +1247,7 @@ export class MapGenerator {
           label: `${w.ammoType} 弹药`,
           subLabel: `×${w.ammoType === '12G' ? 24 : 90}`,
           position: { x: lx + 1.0, y: ly, z: lz + 0.5 },
-          color: '#fbbf24',
+          color: AMMO_DISPLAY[w.ammoType].color,
           rarity: 'common',
           ammoType: w.ammoType,
           amount: w.ammoType === '12G' ? 24 : 90
@@ -1420,7 +1420,7 @@ export class MapGenerator {
           label: `${w.ammoType} 弹药`,
           subLabel: '×120',
           position: { x, y, z: 4.5 },
-          color: '#fbbf24',
+          color: AMMO_DISPLAY[w.ammoType].color,
           rarity: 'rare',
           ammoType: w.ammoType,
           amount: w.ammoType === '.50BMG' ? 40 : w.ammoType === '.300' ? 40 : 120,
