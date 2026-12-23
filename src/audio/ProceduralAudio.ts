@@ -241,6 +241,19 @@ export class ProceduralAudio {
     this.playBeep(360, 0.08, 0.14);
   }
 
+  public playFlashbang(distanceFactor = 1.0): void {
+    if (!this.ctx || this.volume <= 0.01) return;
+    const dist = Math.max(0.08, Math.min(1, distanceFactor));
+    if (this.playBuffer('flashbang_boom', dist * this.volume * 0.95, 1.0, 2000 + dist * 16000)) return;
+    this.playExplosion(dist * 0.7);
+  }
+
+  public playSmokeHiss(distanceFactor = 1.0): void {
+    if (!this.ctx || this.volume <= 0.01) return;
+    const dist = Math.max(0.08, Math.min(1, distanceFactor));
+    this.playBuffer('smoke_hiss', dist * this.volume * 0.55, 1.0, 2500 + dist * 12000, 0, 2.2);
+  }
+
   public playHitmarker(headshot: boolean, killed: boolean): void {
     if (!this.ctx || this.volume <= 0.01) return;
     const now = this.ctx.currentTime;

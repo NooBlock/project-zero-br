@@ -15,7 +15,7 @@ export interface SoldierRig {
   rightLeg: THREE.Mesh;
   gun: THREE.Mesh;
   chute: THREE.Mesh;
-  // Upgraded rigged GLTF fields (optional while fallback placeholder is active)
+  // Upgraded rigged GLTF fields
   isRigged?: boolean;
   gltfModel?: THREE.Object3D;
   mixer?: THREE.AnimationMixer;
@@ -25,13 +25,28 @@ export interface SoldierRig {
     run?: THREE.AnimationAction;
   };
   currentAction?: 'idle' | 'walk' | 'run';
+  hipsBone?: THREE.Object3D | null;
+  hipsRestZ?: number;
+  spineBone?: THREE.Object3D | null;
   spine1?: THREE.Object3D | null;
   spine2?: THREE.Object3D | null;
   neckBone?: THREE.Object3D | null;
   headBone?: THREE.Object3D | null;
+  rightArmBone?: THREE.Object3D | null;
+  rightForeArmBone?: THREE.Object3D | null;
   rightHandBone?: THREE.Object3D | null;
+  leftArmBone?: THREE.Object3D | null;
+  leftForeArmBone?: THREE.Object3D | null;
+  leftHandBone?: THREE.Object3D | null;
+  leftUpLegBone?: THREE.Object3D | null;
+  leftLegBone?: THREE.Object3D | null;
+  leftFootBone?: THREE.Object3D | null;
+  rightUpLegBone?: THREE.Object3D | null;
+  rightLegBone?: THREE.Object3D | null;
+  rightFootBone?: THREE.Object3D | null;
+  weaponMount?: THREE.Group | null;
   attachedGun?: THREE.Group | null;
-  attachedGunId?: string | null;
+  attachedGunSig?: string | null;
   attachedHelmet?: THREE.Mesh | null;
   attachedHelmetTier?: number;
   factionColor: string;
@@ -74,7 +89,6 @@ export function loadSoldierTemplate(): Promise<SoldierTemplate | null> {
     .loadAsync('/models/Soldier.glb')
     .then(gltf => {
       const root = gltf.scene;
-      // Ensure accurate PBR color spaces and shadow flags on source meshes
       root.traverse(obj => {
         if ((obj as THREE.Mesh).isMesh) {
           const m = obj as THREE.Mesh;
@@ -91,7 +105,6 @@ export function loadSoldierTemplate(): Promise<SoldierTemplate | null> {
         }
       });
 
-      // Normalize height to 1.78m and seat feet strictly on y = 0
       root.updateMatrixWorld(true);
       const box = new THREE.Box3().setFromObject(root);
       const size = new THREE.Vector3();
@@ -173,7 +186,6 @@ function attachRiggedModelToRig(rig: SoldierRig, tpl: SoldierTemplate): void {
   const clone = SkeletonUtils.clone(tpl.scene);
   clone.scale.setScalar(tpl.scaleFactor);
   clone.position.set(0, tpl.footOffsetY, 0);
-  // Soldier.glb faces -Z natively in Three.js example (check orientation)
   clone.rotation.set(0, 0, 0);
 
   const tint = new THREE.Color(rig.factionColor);
@@ -200,7 +212,6 @@ function attachRiggedModelToRig(rig: SoldierRig, tpl: SoldierTemplate): void {
             mat.metalness = 0.85;
             mat.roughness = 0.18;
           } else {
-            // Subtle faction tint blending preserves detailed armor textures while making friend/foe instantly legible
             mat.color.set('#ffffff').lerp(tint, 0.42);
             mat.roughness = Math.max(0.45, mat.roughness ?? 0.65);
           }
@@ -230,25 +241,55 @@ function attachRiggedModelToRig(rig: SoldierRig, tpl: SoldierTemplate): void {
   rig.actions = actions;
   rig.animMaterials = animMaterials;
   rig.origTintColors = origTintColors;
+
+  rig.hipsBone = findBone(clone, 'mixamorigHips') ?? findBone(clone, 'Hips');
+  rig.hipsRestZ = rig.hipsBone ? rig.hipsBone.position.z : 106.13;
+  rig.spineBone = findBone(clone, 'mixamorigSpine') ?? findBone(clone, 'Spine');
   rig.spine1 = findBone(clone, 'mixamorigSpine1') ?? findBone(clone, 'Spine1');
   rig.spine2 = findBone(clone, 'mixamorigSpine2') ?? findBone(clone, 'Spine2');
   rig.neckBone = findBone(clone, 'mixamorigNeck') ?? findBone(clone, 'Neck');
   rig.headBone = findBone(clone, 'mixamorigHead') ?? findBone(clone, 'Head');
+  rig.rightArmBone = findBone(clone, 'mixamorigRightArm') ?? findBone(clone, 'RightArm');
+  rig.rightForeArmBone = findBone(clone, 'mixamorigRightForeArm') ?? findBone(clone, 'RightForeArm');
   rig.rightHandBone = findBone(clone, 'mixamorigRightHand') ?? findBone(clone, 'RightHand');
-  rig.isRigged = true;
+  rig.leftArmBone = findBone(clone, 'mixamorigLeftArm') ?? findBone(clone, 'LeftArm');
+  rig.leftForeArmBone = findBone(clone, 'mixamorigLeftForeArm') ?? findBone(clone, 'LeftForeArm');
+  rig.leftHandBone = findBone(clone, 'mixamorigLeftHand') ?? findBone(clone, 'LeftHand');
+  rig.leftUpLegBone = findBone(clone, 'mixamorigLeftUpLeg') ?? findBone(clone, 'LeftUpLeg');
+  rig.leftLegBone = findBone(clone, 'mixamorigLeftLeg') ?? findBone(clone, 'LeftLeg');
+  rig.leftFootBone = findBone(clone, 'mixamorigLeftFoot') ?? findBone(clone, 'LeftFoot');
+  rig.rightUpLegBone = findBone(clone, 'mixamorigRightUpLeg') ?? findBone(clone, 'RightUpLeg');
+  rig.rightLegBone = findBone(clone, 'mixamorigRightLeg') ?? findBone(clone, 'RightLeg');
+  rig.rightFootBone = findBone(clone, 'mixamorigRightFoot') ?? findBone(clone, 'RightFoot');
 
-  // Attach tactical helmet shell on Head bone (subtle colored rim/cap matching tier)
+  // Dedicated cm-space weapon mount attached to upper chest (Spine2):
+  // Spine2 axes (verified): +X = LEFT, +Y = UP, +Z = FORWARD (world -Z).
+  // Node Character scales by 0.01, so weaponMount scales by 105 (~1.05x real-world meter scale!).
+  if (rig.spine2) {
+    const mount = new THREE.Group();
+    mount.name = 'tpp_weapon_mount';
+    mount.position.set(-16, 4, 34); // right shoulder/chest forward
+    // createWeaponMesh points down -Z; in Spine2 local space +Z is forward, so rotate Y by PI!
+    mount.rotation.set(0.04, Math.PI + 0.08, 0);
+    mount.scale.setScalar(105);
+    rig.spine2.add(mount);
+    rig.weaponMount = mount;
+  }
+
+  // Attach tactical helmet shell on Head bone (cm space!)
   if (rig.headBone) {
     const hMesh = new THREE.Mesh(
-      new THREE.SphereGeometry(13.5, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.56),
+      new THREE.SphereGeometry(14.5, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.56),
       new THREE.MeshStandardMaterial({ color: rig.helmetColor, roughness: 0.42, metalness: 0.45 })
     );
-    hMesh.position.set(0, 7.5, -1.0);
+    hMesh.position.set(0, 10.5, 1.5);
     hMesh.visible = false;
     rig.headBone.add(hMesh);
     rig.attachedHelmet = hMesh;
     rig.attachedHelmetTier = 0;
   }
+
+  rig.isRigged = true;
 }
 
 export function createSoldierRig(colorHex: string, helmetColor = '#334155', chuteColor = '#f8fafc'): SoldierRig {
@@ -302,36 +343,44 @@ export function createSoldierRig(colorHex: string, helmetColor = '#334155', chut
   return rig;
 }
 
-function updateAttachedWeaponAndHelmet(rig: SoldierRig, weaponId: string | null | undefined, helmetTier = 0, showGun = true): void {
+function updateAttachedWeaponAndHelmet(
+  rig: SoldierRig,
+  weaponId: string | null | undefined,
+  attachments: Partial<WeaponAttachments> | undefined,
+  helmetTier = 0,
+  showGun = true
+): void {
   if (!rig.isRigged) {
     rig.gun.visible = showGun && Boolean(weaponId);
     return;
   }
 
-  // Right-hand bone weapon attachment
-  if (rig.rightHandBone) {
+  if (rig.weaponMount) {
     const wantId = showGun && weaponId ? weaponId : null;
-    if (wantId !== rig.attachedGunId) {
+    const sig = wantId
+      ? `${wantId}|${attachments?.scope ?? 'iron'}|${attachments?.muzzle ?? 'none'}|${attachments?.grip ?? 'none'}|${attachments?.mag ?? 'none'}`
+      : '';
+    if (sig !== rig.attachedGunSig) {
       if (rig.attachedGun) {
-        rig.rightHandBone.remove(rig.attachedGun);
+        rig.weaponMount.remove(rig.attachedGun);
         rig.attachedGun = null;
       }
-      rig.attachedGunId = wantId;
+      rig.attachedGunSig = sig;
       if (wantId) {
-        const wMesh = createWeaponMesh(wantId);
-        // Scale up for Mixamo cm-space bone hierarchy (model itself is scaled by ~0.01)
-        const invScale = rig.gltfModel && rig.gltfModel.scale.x > 0.0001 ? 1 / rig.gltfModel.scale.x : 1.0;
-        wMesh.scale.setScalar(invScale * 0.92);
-        wMesh.position.set(0, 4.0, 2.0);
-        wMesh.rotation.set(Math.PI * 0.45, 0, Math.PI * 0.5);
-        rig.rightHandBone.add(wMesh);
+        const wMesh = createWeaponMesh(wantId, attachments, false);
+        wMesh.traverse(o => {
+          if ((o as THREE.Mesh).isMesh) {
+            o.castShadow = true;
+            o.receiveShadow = true;
+          }
+        });
+        rig.weaponMount.add(wMesh);
         rig.attachedGun = wMesh;
       }
     }
     if (rig.attachedGun) rig.attachedGun.visible = Boolean(wantId);
   }
 
-  // Tiered helmet color cue on Head bone
   if (rig.attachedHelmet && rig.attachedHelmetTier !== helmetTier) {
     rig.attachedHelmetTier = helmetTier;
     rig.attachedHelmet.visible = helmetTier > 0;
@@ -350,6 +399,46 @@ function transitionAction(rig: SoldierRig, next: 'idle' | 'walk' | 'run'): void 
   rig.currentAction = next;
 }
 
+const _tmpBp = new THREE.Vector3();
+const _tmpBq = new THREE.Quaternion();
+const _tmpBs = new THREE.Vector3();
+const _tmpCp = new THREE.Vector3();
+const _tmpPq = new THREE.Quaternion();
+const _tmpCurDir = new THREE.Vector3();
+const _tmpTargetDir = new THREE.Vector3();
+const _tmpDeltaQ = new THREE.Quaternion();
+const _tmpRootInvQ = new THREE.Quaternion();
+
+/**
+ * Aims a bone so the vector (bone -> child) aligns with desiredDir in the soldier's bodyPivot local frame.
+ * Works regardless of Mixamo bind-pose pre-rotations, player yaw, or prone bodyPivot pitch!
+ */
+function aimBoneInFrame(
+  bone: THREE.Object3D | null | undefined,
+  child: THREE.Object3D | null | undefined,
+  frameObj: THREE.Object3D,
+  dx: number,
+  dy: number,
+  dz: number
+): void {
+  if (!bone || !child || !bone.parent) return;
+  frameObj.getWorldQuaternion(_tmpRootInvQ);
+  _tmpTargetDir.set(dx, dy, dz).normalize().applyQuaternion(_tmpRootInvQ);
+
+  bone.updateMatrixWorld(true);
+  bone.matrixWorld.decompose(_tmpBp, _tmpBq, _tmpBs);
+  child.getWorldPosition(_tmpCp);
+  _tmpCurDir.subVectors(_tmpCp, _tmpBp);
+  if (_tmpCurDir.lengthSq() < 1e-6) return;
+  _tmpCurDir.normalize();
+
+  _tmpDeltaQ.setFromUnitVectors(_tmpCurDir, _tmpTargetDir);
+  _tmpDeltaQ.multiply(_tmpBq); // new world quat
+  bone.parent.getWorldQuaternion(_tmpPq);
+  bone.quaternion.copy(_tmpPq.invert().multiply(_tmpDeltaQ));
+  bone.updateMatrixWorld(true);
+}
+
 export function animateSoldierRig(
   rig: SoldierRig,
   stance: Stance,
@@ -362,12 +451,13 @@ export function animateSoldierRig(
   moveSpeed = 0,
   weaponId: string | null = null,
   helmetTier = 0,
-  updateMixer = true
+  updateMixer = true,
+  attachments?: Partial<WeaponAttachments>
 ): void {
   rig.chute.visible = parachuting;
 
   if (rig.isRigged && rig.mixer && rig.animMaterials) {
-    // Optical camo translucency on rigged Soldier.glb materials
+    // Optical camo translucency
     for (let i = 0; i < rig.animMaterials.length; i++) {
       const mat = rig.animMaterials[i];
       if (camo) {
@@ -383,10 +473,10 @@ export function animateSoldierRig(
       }
     }
 
-    // Drive Idle / Walk / Run clips based on real horizontal velocity
-    if (freefalling || parachuting) {
+    // Drive base locomotion clip (Idle / Walk / Run)
+    if (freefalling || parachuting || stance === 'prone') {
       transitionAction(rig, 'idle');
-    } else if (moveSpeed > 5.2) {
+    } else if (moveSpeed > 5.2 && stance === 'stand') {
       transitionAction(rig, 'run');
     } else if (moveSpeed > 0.35) {
       transitionAction(rig, 'walk');
@@ -397,34 +487,87 @@ export function animateSoldierRig(
       rig.mixer.update(Math.min(0.05, Math.max(0, dt)));
     }
 
-    // Strict YXZ child bodyPivot rotations (never flips root!)
+    // Always keep unit scale — NEVER squash the body vertically!
+    rig.bodyPivot.scale.set(1, 1, 1);
+
+    const hasWeapon = Boolean(weaponId) && !parachuting && !freefalling;
+
+    // 1. Stance-specific bodyPivot & hip/leg skeletal overrides (strict YXZ child bodyPivot!)
     if (freefalling) {
       rig.bodyPivot.rotation.set(-Math.PI * 0.42, 0, 0);
       rig.bodyPivot.position.set(0, 0.52, 0.45);
-      rig.bodyPivot.scale.set(1, 1, 1);
+      if (rig.hipsBone) rig.hipsBone.position.z = rig.hipsRestZ ?? 106.13;
       if (rig.spine1) rig.spine1.rotation.z = 0;
-      if (rig.neckBone) rig.neckBone.rotation.x = 0.55;
+      rig.root.updateMatrixWorld(true);
+      aimBoneInFrame(rig.leftArmBone, rig.leftForeArmBone, rig.bodyPivot, -0.78, 0.25, 0.52);
+      aimBoneInFrame(rig.rightArmBone, rig.rightForeArmBone, rig.bodyPivot, 0.78, 0.25, 0.52);
+      aimBoneInFrame(rig.leftUpLegBone, rig.leftLegBone, rig.bodyPivot, -0.22, -0.92, 0.32);
+      aimBoneInFrame(rig.rightUpLegBone, rig.rightLegBone, rig.bodyPivot, 0.22, -0.92, 0.32);
+    } else if (parachuting) {
+      rig.bodyPivot.rotation.set(0.06, 0, 0);
+      rig.bodyPivot.position.set(0, 0, 0);
+      if (rig.hipsBone) rig.hipsBone.position.z = rig.hipsRestZ ?? 106.13;
+      rig.root.updateMatrixWorld(true);
+      aimBoneInFrame(rig.leftUpLegBone, rig.leftLegBone, rig.bodyPivot, -0.10, -0.82, -0.56);
+      aimBoneInFrame(rig.leftLegBone, rig.leftFootBone, rig.bodyPivot, 0.02, -0.88, 0.46);
+      aimBoneInFrame(rig.rightUpLegBone, rig.rightLegBone, rig.bodyPivot, 0.10, -0.88, -0.46);
+      aimBoneInFrame(rig.rightLegBone, rig.rightFootBone, rig.bodyPivot, 0.02, -0.92, 0.38);
+      aimBoneInFrame(rig.leftArmBone, rig.leftForeArmBone, rig.bodyPivot, -0.32, 0.88, 0.28);
+      aimBoneInFrame(rig.rightArmBone, rig.rightForeArmBone, rig.bodyPivot, 0.32, 0.88, 0.28);
     } else if (stance === 'prone') {
-      rig.bodyPivot.rotation.set(-Math.PI / 2 + 0.08, 0, 0);
-      rig.bodyPivot.position.set(0, 0.22, 0.72);
-      rig.bodyPivot.scale.set(1, 1, 1);
-      if (rig.spine1) rig.spine1.rotation.z = -lean * 0.22;
-      if (rig.neckBone) rig.neckBone.rotation.x = Math.PI * 0.34;
+      // Face-down prone crawl: rotate ONLY child bodyPivot around local X!
+      rig.bodyPivot.rotation.set(-Math.PI / 2 + 0.06, 0, 0);
+      rig.bodyPivot.position.set(0, 0.22, 0.78);
+      if (rig.hipsBone) rig.hipsBone.position.z = rig.hipsRestZ ?? 106.13;
+      if (rig.spine1) rig.spine1.rotation.z = -lean * 0.20;
+      rig.root.updateMatrixWorld(true);
+
+      const crawl = moveSpeed > 0.25 ? Math.sin(walkPhase * 1.15) : 0;
+      // Lift head/upper chest to look straight ahead along world -Z
+      aimBoneInFrame(rig.spine2, rig.neckBone, rig.bodyPivot, 0, 0.96, -0.28);
+      aimBoneInFrame(rig.neckBone, rig.headBone, rig.bodyPivot, 0, 0.72, -0.68);
+      // Legs extended flat behind with alternating crawl bend
+      aimBoneInFrame(rig.leftUpLegBone, rig.leftLegBone, rig.bodyPivot, -0.18 - Math.max(0, crawl) * 0.16, -0.96, Math.max(0, crawl) * 0.22);
+      aimBoneInFrame(rig.leftLegBone, rig.leftFootBone, rig.bodyPivot, -0.05, -0.94, Math.max(0, crawl) * 0.35 + 0.08);
+      aimBoneInFrame(rig.rightUpLegBone, rig.rightLegBone, rig.bodyPivot, 0.18 + Math.max(0, -crawl) * 0.16, -0.96, Math.max(0, -crawl) * 0.22);
+      aimBoneInFrame(rig.rightLegBone, rig.rightFootBone, rig.bodyPivot, 0.05, -0.94, Math.max(0, -crawl) * 0.35 + 0.08);
     } else if (stance === 'crouch') {
-      rig.bodyPivot.rotation.set(0, 0, 0);
-      rig.bodyPivot.position.set(0, -0.04, 0);
-      rig.bodyPivot.scale.set(1, 0.72, 1);
-      if (rig.spine1) rig.spine1.rotation.z = -lean * 0.32;
-      if (rig.neckBone) rig.neckBone.rotation.x = 0;
-    } else {
+      // Genuine skeletal knee-bend tactical crouch (NO vertical scale squash, feet firmly grounded!)
       rig.bodyPivot.rotation.set(0, 0, 0);
       rig.bodyPivot.position.set(0, 0, 0);
-      rig.bodyPivot.scale.set(1, 1, 1);
+      if (rig.hipsBone) rig.hipsBone.position.z = (rig.hipsRestZ ?? 106.13) - 30;
+      if (rig.spine1) rig.spine1.rotation.z = -lean * 0.30;
+      rig.root.updateMatrixWorld(true);
+
+      const stride = moveSpeed > 0.25 ? Math.sin(walkPhase * 1.2) * 0.24 : 0;
+      aimBoneInFrame(rig.spineBone, rig.spine2, rig.bodyPivot, 0, 0.94, -0.34);
+      aimBoneInFrame(rig.neckBone, rig.headBone, rig.bodyPivot, 0, 0.98, 0.18);
+      aimBoneInFrame(rig.leftUpLegBone, rig.leftLegBone, rig.bodyPivot, -0.12, -0.48 + stride * 0.35, -0.86 + stride * 0.3);
+      aimBoneInFrame(rig.leftLegBone, rig.leftFootBone, rig.bodyPivot, 0.02, -0.94, 0.32 - stride * 0.35);
+      aimBoneInFrame(rig.rightUpLegBone, rig.rightLegBone, rig.bodyPivot, 0.12, -0.76 - stride * 0.35, -0.62 - stride * 0.3);
+      aimBoneInFrame(rig.rightLegBone, rig.rightFootBone, rig.bodyPivot, 0.02, -0.90, 0.44 + stride * 0.35);
+    } else {
+      // Standing pose (keep natural Idle/Walk/Run legs, apply lean)
+      rig.bodyPivot.rotation.set(0, 0, 0);
+      rig.bodyPivot.position.set(0, 0, 0);
+      if (rig.hipsBone && rig.hipsRestZ !== undefined) rig.hipsBone.position.z = rig.hipsRestZ;
       if (rig.spine1) rig.spine1.rotation.z = -lean * 0.32;
-      if (rig.neckBone) rig.neckBone.rotation.x = 0;
+      rig.root.updateMatrixWorld(true);
     }
 
-    updateAttachedWeaponAndHelmet(rig, weaponId, helmetTier, !parachuting && !freefalling);
+    // 2. Two-handed tactical rifle holding pose via world-space IK (works in Stand / Crouch / Prone!)
+    if (hasWeapon && !freefalling && !parachuting) {
+      if (rig.weaponMount) {
+        rig.weaponMount.position.set(-16, -2, 34);
+        rig.weaponMount.rotation.set(0.02, Math.PI + 0.06, 0);
+      }
+      aimBoneInFrame(rig.rightArmBone, rig.rightForeArmBone, rig.bodyPivot, 0.12, -0.76, -0.64);
+      aimBoneInFrame(rig.rightForeArmBone, rig.rightHandBone, rig.bodyPivot, -0.16, 0.24, -0.95);
+      aimBoneInFrame(rig.leftArmBone, rig.leftForeArmBone, rig.bodyPivot, 0.34, -0.56, -0.75);
+      aimBoneInFrame(rig.leftForeArmBone, rig.leftHandBone, rig.bodyPivot, 0.54, 0.14, -0.82);
+    }
+
+    updateAttachedWeaponAndHelmet(rig, weaponId, attachments, helmetTier, !parachuting && !freefalling);
     return;
   }
 
@@ -450,6 +593,7 @@ export function animateSoldierRig(
     }
   });
 
+  rig.bodyPivot.scale.set(1, 1, 1);
   if (freefalling) {
     rig.bodyPivot.rotation.x = -Math.PI * 0.42;
     rig.bodyPivot.position.set(0, 0.45, 0.35);
@@ -514,7 +658,7 @@ export function animateSoldierRig(
     rig.leftLeg.rotation.z = 0;
     rig.rightLeg.rotation.z = 0;
   }
-  updateAttachedWeaponAndHelmet(rig, weaponId, helmetTier, !parachuting && !freefalling);
+  updateAttachedWeaponAndHelmet(rig, weaponId, attachments, helmetTier, !parachuting && !freefalling);
 }
 
 export class ViewmodelAndCharacterRenderer {
@@ -752,7 +896,8 @@ export class ViewmodelAndCharacterRenderer {
         speed,
         a.weaponId,
         a.helmet.tier,
-        shouldTickMixer
+        shouldTickMixer,
+        a.attachments
       );
     }
     for (const [id, rig] of this.aiRigs.entries()) {

@@ -42,6 +42,40 @@ export interface CargoPlaneState {
   isMatchPlane: boolean;
 }
 
+export function computeGrappleSlingshotVelocity(params: {
+  pullDir: Vec3;
+  pullSpeed: number;
+  lookDir: Vec3;
+  wishX: number;
+  wishZ: number;
+  nearEdge: boolean;
+}): Vec3 {
+  const { pullDir, pullSpeed, lookDir, wishX, wishZ, nearEdge } = params;
+  const isUpwardIntent = nearEdge || lookDir.y > 0.22 || pullDir.y > 0.35;
+  const wishLen = Math.hypot(wishX, wishZ);
+  const wnx = wishLen > 0.05 ? wishX / wishLen : pullDir.x;
+  const wnz = wishLen > 0.05 ? wishZ / wishLen : pullDir.z;
+  const pH = Math.hypot(pullDir.x, pullDir.z) || 1;
+  const pnx = pullDir.x / pH;
+  const pnz = pullDir.z / pH;
+
+  // Blend pull direction with player's look & movement input (Widowmaker slingshot feel!)
+  const dirX = pnx * 0.52 + lookDir.x * 0.28 + wnx * 0.20;
+  const dirZ = pnz * 0.52 + lookDir.z * 0.28 + wnz * 0.20;
+  const dh = Math.hypot(dirX, dirZ) || 1;
+
+  if (isUpwardIntent) {
+    // High-arc ledge launch ("super jump" / sky fling)
+    const horizSpeed = Math.max(16, Math.min(24, pullSpeed * 0.58 + 3));
+    const vy = Math.max(14.5, Math.min(19.5, 13.5 + Math.max(0, lookDir.y) * 5.0 + (nearEdge ? 2.8 : 0)));
+    return { x: (dirX / dh) * horizSpeed, y: vy, z: (dirZ / dh) * horizSpeed };
+  }
+  // Forward horizontal slingshot vault
+  const horizSpeed = Math.max(22, Math.min(28, pullSpeed * 0.72 + 4));
+  const vy = Math.max(11.5, Math.min(14.5, 11.5 + Math.max(0, lookDir.y) * 6.0));
+  return { x: (dirX / dh) * horizSpeed, y: vy, z: (dirZ / dh) * horizSpeed };
+}
+
 export class InnovationSystem {
   public anomaly: ActiveAnomaly = { type: 'NONE', x: 0, z: 0, radius: 130, startedAt: 0, expiresAt: 0 };
   public shields: DeployedShield[] = [];
@@ -63,6 +97,10 @@ export class InnovationSystem {
   public grappleActive = false;
   public grappleTarget: Vec3 = { x: 0, y: 0, z: 0 };
   public grappleTimer = 0;
+  public grappleElapsed = 0;
+  public grappleGraceTimer = 0;
+  public grappleSafeFallTimer = 0;
+  public grappleVel: Vec3 = { x: 0, y: 0, z: 0 };
 
   private airdropTimer = 75;
   private collision: SpatialCollision;
@@ -83,6 +121,11 @@ export class InnovationSystem {
     this.camoActiveTimer = 0;
     this.bountyPingTimer = 0;
     this.grappleActive = false;
+    this.grappleTimer = 0;
+    this.grappleElapsed = 0;
+    this.grappleGraceTimer = 0;
+    this.grappleSafeFallTimer = 0;
+    this.grappleVel = { x: 0, y: 0, z: 0 };
     this.airdropTimer = 68;
     this.plane.active = false;
   }
@@ -263,19 +306,23 @@ export class InnovationSystem {
     }
 
     if (chipId === 'grapple_hook') {
-      const hit = this.collision.raycast(eyePos, lookDir, 52);
+      const hit = this.collision.raycast(eyePos, lookDir, 55);
       if (!hit.hit) {
-        return { ok: false, message: '前方 52m 内无钩索锚点！' };
+        return { ok: false, message: '前方 55m 内无钩索锚点！' };
       }
+      const ledgeBoost = Math.abs(hit.normal.y) < 0.35 ? 0.55 : 0.25;
       this.grappleActive = true;
       this.grappleTarget = {
         x: hit.point.x + hit.normal.x * 0.45,
-        y: hit.point.y + 0.35,
+        y: hit.point.y + ledgeBoost,
         z: hit.point.z + hit.normal.z * 0.45
       };
-      this.grappleTimer = 0.68;
+      this.grappleTimer = Math.max(0.55, Math.min(1.45, hit.distance / 32));
+      this.grappleElapsed = 0;
+      this.grappleGraceTimer = 0;
+      this.grappleSafeFallTimer = 3.2;
       this.chipCooldown = ignoreCooldownAndEmp ? 0 : spec.cooldown;
-      return { ok: true, message: `钩索牵引 (${hit.distance.toFixed(0)}m)` };
+      return { ok: true, message: `钩锁牵引 (${hit.distance.toFixed(0)}m) · 按 [Space] 弹射飞跃!` };
     }
 
     return { ok: false, message: '' };
@@ -325,6 +372,8 @@ export class InnovationSystem {
     if (this.camoActiveTimer > 0) this.camoActiveTimer = Math.max(0, this.camoActiveTimer - dt);
     if (this.camoDecloakFlash > 0) this.camoDecloakFlash = Math.max(0, this.camoDecloakFlash - dt * 2.5);
     if (this.bountyPingTimer > 0) this.bountyPingTimer = Math.max(0, this.bountyPingTimer - dt);
+    if (this.grappleGraceTimer > 0) this.grappleGraceTimer = Math.max(0, this.grappleGraceTimer - dt);
+    if (this.grappleSafeFallTimer > 0) this.grappleSafeFallTimer = Math.max(0, this.grappleSafeFallTimer - dt);
 
     // Anomaly expiration
     if (this.anomaly.type !== 'NONE' && nowSec > this.anomaly.expiresAt) {

@@ -52,7 +52,7 @@ import { computeHitDamage } from '../combat/DamageModel';
 import { computeFragDamage, ThrowableDetonationEvent, ThrowableSystem } from '../combat/ThrowableSystem';
 import { SafeZoneSystem } from '../core/SafeZoneSystem';
 import { DroppedGearInfo, GearSlot, InventorySystem, OverflowDropEntry } from '../core/InventorySystem';
-import { InnovationSystem } from '../innovation/InnovationSystem';
+import { computeGrappleSlingshotVelocity, InnovationSystem } from '../innovation/InnovationSystem';
 import { VehicleSystem } from '../world/VehicleSystem';
 import { WEATHER_SPECS, WeatherSystem, WeatherType } from '../world/WeatherSystem';
 import { AISystem } from '../ai/AISystem';
@@ -158,6 +158,7 @@ export class GameEngine {
   private boltOpenSfxPlayed = false;
   private boltCloseSfxPlayed = false;
   public recoilKick = 0;
+  private grappleFovBoost = 0;
   private recoilRecoveryPitch = 0;
   private sinceLastShot = 99;
   public screenShake = 0;
@@ -1322,6 +1323,41 @@ export class GameEngine {
   }
 
   private tryJumpOrVault(): void {
+    // Widowmaker-style Grapple Slingshot Jump! Press Space while reeling in OR within 0.30s grace window!
+    if ((this.innovation.grappleActive && this.innovation.grappleElapsed >= 0.08) || this.innovation.grappleGraceTimer > 0) {
+      const look = this.getLookDirection();
+      const fwd = (this.keys.has(this.keybinds.binds.moveForward) ? 1 : 0) - (this.keys.has(this.keybinds.binds.moveBack) ? 1 : 0);
+      const strafe = (this.keys.has(this.keybinds.binds.moveRight) ? 1 : 0) - (this.keys.has(this.keybinds.binds.moveLeft) ? 1 : 0);
+      const fx = -Math.sin(this.yaw);
+      const fz = -Math.cos(this.yaw);
+      const rx = Math.cos(this.yaw);
+      const rz = -Math.sin(this.yaw);
+      const wishX = fx * fwd + rx * strafe;
+      const wishZ = fz * fwd + rz * strafe;
+
+      const gv = this.innovation.grappleVel;
+      const pullSpd = Math.hypot(gv.x, gv.y, gv.z) || 32;
+      const pullDir = { x: gv.x / pullSpd, y: gv.y / pullSpd, z: gv.z / pullSpd };
+      const distToAnchor = Math.hypot(
+        this.innovation.grappleTarget.x - this.playerPos.x,
+        this.innovation.grappleTarget.y - this.playerPos.y,
+        this.innovation.grappleTarget.z - this.playerPos.z
+      );
+      const nearEdge = distToAnchor < 6.5 || this.innovation.grappleGraceTimer > 0;
+      const launch = computeGrappleSlingshotVelocity({ pullDir, pullSpeed: pullSpd, lookDir: look, wishX, wishZ, nearEdge });
+
+      this.innovation.grappleActive = false;
+      this.innovation.grappleGraceTimer = 0;
+      this.innovation.grappleSafeFallTimer = 3.6;
+      this.playerVel = { ...launch };
+      this.grounded = false;
+      this.stance = 'stand';
+      this.grappleFovBoost = 10;
+      this.audio.playChipActivate();
+      this.showToast(nearEdge ? '⚡ 钩锁边缘飞天弹射!' : '⚡ 钩锁前冲弹射!', 1.4);
+      return;
+    }
+
     if (this.vaulting) return;
     const fastVault = this.inventory.passiveChip === 'grav_boots';
     const vr = this.collision.checkVault(this.playerPos, this.yaw, fastVault);
@@ -1708,16 +1744,33 @@ export class GameEngine {
 
     if (this.innovation.grappleActive) {
       this.innovation.grappleTimer -= dt;
+      this.innovation.grappleElapsed += dt;
       const dx = this.innovation.grappleTarget.x - this.playerPos.x;
       const dy = this.innovation.grappleTarget.y - this.playerPos.y;
       const dz = this.innovation.grappleTarget.z - this.playerPos.z;
-      const dist = Math.hypot(dx, dy, dz);
-      if (dist < 1.5 || this.innovation.grappleTimer <= 0) this.innovation.grappleActive = false;
-      else {
-        const pull = 38 * dt;
-        this.playerPos.x += (dx / dist) * pull;
-        this.playerPos.y += (dy / dist) * pull;
-        this.playerPos.z += (dz / dist) * pull;
+      const dist = Math.hypot(dx, dy, dz) || 1;
+      const pullSpd = Math.min(42, 24 + this.innovation.grappleElapsed * 48);
+      const vx = (dx / dist) * pullSpd;
+      const vy = (dy / dist) * pullSpd;
+      const vz = (dz / dist) * pullSpd;
+      this.innovation.grappleVel = { x: vx, y: vy, z: vz };
+
+      if (dist < 2.2 || this.innovation.grappleTimer <= 0) {
+        this.innovation.grappleActive = false;
+        this.innovation.grappleGraceTimer = 0.30;
+        this.innovation.grappleSafeFallTimer = 3.2;
+        // Preserve natural ledge-mantle momentum instead of dead-stopping!
+        this.playerVel = {
+          x: vx * 0.68,
+          y: Math.max(vy * 0.55, 7.2),
+          z: vz * 0.68
+        };
+        this.grounded = false;
+      } else {
+        this.playerPos.x += vx * dt;
+        this.playerPos.y += vy * dt;
+        this.playerPos.z += vz * dt;
+        this.playerVel = { x: vx, y: vy, z: vz };
         this.grounded = false;
       }
       return;
@@ -1874,7 +1927,8 @@ export class GameEngine {
     if (wl > 0.01) { wishX /= wl; wishZ /= wl; }
 
     const onIce = this.terrain.isOnIce(this.playerPos.x, this.playerPos.z);
-    const accel = onIce ? 3.8 : 22.0;
+    // Low air control preserves Widowmaker grapple-slingshot arcs cleanly in mid-air!
+    const accel = !this.grounded ? 2.4 : onIce ? 3.8 : 22.0;
     this.playerVel.x += (wishX * speed - this.playerVel.x) * Math.min(1, accel * dt);
     this.playerVel.z += (wishZ * speed - this.playerVel.z) * Math.min(1, accel * dt);
 
@@ -1889,8 +1943,9 @@ export class GameEngine {
     const capH = this.stance === 'prone' ? 0.55 : this.stance === 'crouch' ? 1.2 : 1.75;
     const res = this.collision.resolveCapsule(this.playerPos, 0.36, capH);
     if (res.grounded) {
-      if (!this.grounded && prevFallVel < -13.5 && !this.cheat.state.godMode) {
-        let fallDmg = (Math.abs(prevFallVel) - 13.5) * 4.5;
+      const safeThreshold = this.innovation.grappleSafeFallTimer > 0 ? -20.5 : -13.5;
+      if (!this.grounded && prevFallVel < safeThreshold && !this.cheat.state.godMode) {
+        let fallDmg = (Math.abs(prevFallVel) - Math.abs(safeThreshold)) * (this.innovation.grappleSafeFallTimer > 0 ? 1.35 : 4.5);
         if (this.inventory.passiveChip === 'grav_boots') fallDmg *= 0.3;
         this.applyPlayerDamage(fallDmg, '坠落', '高空摔落');
       }
@@ -2153,12 +2208,20 @@ export class GameEngine {
 
   private handleExplosion(ev: ThrowableDetonationEvent): void {
     const distToPlayer = Math.hypot(ev.position.x - this.playerPos.x, ev.position.y - (this.playerPos.y + 0.9), ev.position.z - this.playerPos.z);
-    this.audio.playExplosion(Math.max(0.12, 1 - distToPlayer / 280));
-    this.screenShake = Math.max(this.screenShake, Math.max(0, 1 - distToPlayer / 38) * 0.58);
-    this.worldRenderer.spawnImpactParticles(ev.position, ev.type === 'smoke' ? '#cbd5e1' : ev.type === 'flash' ? '#fff' : '#f97316', ev.type === 'smoke' ? 10 : 36);
-    if (ev.type === 'smoke' || ev.type === 'molotov') return;
-
+    const distFac = Math.max(0.12, 1 - distToPlayer / 280);
+    if (ev.type === 'smoke') {
+      this.audio.playSmokeHiss(distFac);
+      return;
+    }
+    if (ev.type === 'molotov') {
+      this.audio.playExplosion(distFac * 0.45);
+      this.worldRenderer.vfx.spawnMolotovBurst(ev.position);
+      return;
+    }
     if (ev.type === 'flash') {
+      this.audio.playFlashbang(distFac);
+      this.worldRenderer.vfx.spawnFlashbang(ev.position);
+      this.screenShake = Math.max(this.screenShake, Math.max(0, 1 - distToPlayer / 26) * 0.35);
       if (distToPlayer < ev.radius) this.flashBlindTimer = Math.max(this.flashBlindTimer, 2.8 * (1 - distToPlayer / ev.radius));
       for (const a of this.ai.agents) {
         if (!a.alive) continue;
@@ -2166,6 +2229,10 @@ export class GameEngine {
       }
       return;
     }
+
+    this.audio.playExplosion(distFac);
+    this.screenShake = Math.max(this.screenShake, Math.max(0, 1 - distToPlayer / 38) * 0.58);
+    this.worldRenderer.vfx.spawnExplosion(ev.position, ev.maxDamage >= 170 && ev.radius >= 12 ? 1.3 : 1.0);
 
     if (distToPlayer < ev.radius && !this.cheat.state.godMode) {
       const pDmg = computeFragDamage(distToPlayer, ev.radius, ev.maxDamage);
@@ -2344,7 +2411,8 @@ export class GameEngine {
   private renderFrame(dt: number): void {
     const activeW = this.inventory.getActiveWeapon();
     const scope = activeW ? SCOPES[activeW.attachments.scope] : SCOPES.iron;
-    let targetFov = this.keybinds.settings.fov;
+    if (this.grappleFovBoost > 0) this.grappleFovBoost = Math.max(0, this.grappleFovBoost - dt * 16);
+    let targetFov = this.keybinds.settings.fov + this.grappleFovBoost;
     if (this.isAds && activeW) {
       if (scope.minZoom !== undefined && scope.maxZoom !== undefined) {
         const mag = Math.max(scope.minZoom, Math.min(scope.maxZoom, activeW.scopeZoom ?? scope.defaultZoom));
@@ -2447,7 +2515,8 @@ export class GameEngine {
       moveSpeed,
       activeW?.weaponId ?? null,
       this.inventory.helmet.tier,
-      true
+      true,
+      activeW?.attachments
     );
 
     const isMoving = moveSpeed > 0.8 && this.grounded;

@@ -16,6 +16,7 @@ import { pbrMaterials, PBRSetName } from './PBRMaterialLibrary';
 import { createLootModel } from './AssetLibrary';
 import { animateSoldierRig, createSoldierRig, SoldierRig } from './CharacterAndWeaponRenderer';
 import { WeatherVisualParams } from '../world/WeatherSystem';
+import { VFXSystem } from './VFXSystem';
 
 export interface ParticleFX {
   mesh: THREE.Mesh;
@@ -26,6 +27,7 @@ export interface ParticleFX {
 
 export class WorldRenderer {
   public readonly scene: THREE.Scene;
+  public readonly vfx: VFXSystem;
   private worldGroup = new THREE.Group();
   private dynamicGroup = new THREE.Group();
 
@@ -70,6 +72,7 @@ export class WorldRenderer {
     this.scene.add(this.dynamicGroup);
     this.tracerGeo.rotateX(Math.PI / 2);
     this.hexTex = createHexShieldTexture();
+    this.vfx = new VFXSystem(this.dynamicGroup);
   }
 
   public clearWorld(): void {
@@ -87,6 +90,7 @@ export class WorldRenderer {
     this.targetMeshes.clear();
     this.dummyRigs.clear();
     this.particles = [];
+    this.vfx.clear();
   }
 
   public buildWorld(config: MapConfig, terrain: TerrainHeightfield, data: GeneratedWorldData): void {
@@ -523,18 +527,7 @@ export class WorldRenderer {
   }
 
   public spawnImpactParticles(pos: Vec3, colorHex: string, count = 5): void {
-    const mat = new THREE.MeshBasicMaterial({ color: colorHex });
-    for (let i = 0; i < count; i++) {
-      const m = new THREE.Mesh(this.particleGeo, mat);
-      m.position.set(pos.x, pos.y, pos.z);
-      this.dynamicGroup.add(m);
-      this.particles.push({
-        mesh: m,
-        vel: new THREE.Vector3((Math.random() - 0.5) * 6.5, 1.5 + Math.random() * 5.5, (Math.random() - 0.5) * 6.5),
-        age: 0,
-        maxAge: 0.35 + Math.random() * 0.25
-      });
-    }
+    this.vfx.spawnImpactParticles(pos, colorHex, count);
   }
 
   public syncDynamic(params: {
@@ -864,49 +857,10 @@ export class WorldRenderer {
       if (!seenDr.has(id)) { this.dynamicGroup.remove(g); this.droneMeshes.delete(id); }
     }
 
-    // Smoke clouds
-    const seenSm = new Set<number>();
-    for (const s of params.smokeClouds) {
-      seenSm.add(s.id);
-      let g = this.smokeMeshes.get(s.id);
-      if (!g) {
-        g = new THREE.Group();
-        const mat = new THREE.MeshLambertMaterial({ color: '#cbd5e1', transparent: true, opacity: 0.84 });
-        for (let k = 0; k < 6; k++) {
-          const puff = new THREE.Mesh(new THREE.DodecahedronGeometry(s.radius * 0.56, 1), mat);
-          puff.position.set((Math.random() - 0.5) * 4, Math.random() * 2.5, (Math.random() - 0.5) * 4);
-          g.add(puff);
-        }
-        this.dynamicGroup.add(g);
-        this.smokeMeshes.set(s.id, g);
-      }
-      const grow = Math.min(1, s.age / 1.5 + 0.25);
-      const fade = s.age > s.maxAge - 3 ? Math.max(0, (s.maxAge - s.age) / 3) : 1;
-      g.position.set(s.x, s.y, s.z);
-      g.scale.setScalar(grow * (0.85 + fade * 0.15));
-    }
-    for (const [id, g] of this.smokeMeshes.entries()) {
-      if (!seenSm.has(id)) { this.dynamicGroup.remove(g); this.smokeMeshes.delete(id); }
-    }
-
-    // Fire zones
-    const seenF = new Set<number>();
-    for (const f of params.fireZones) {
-      seenF.add(f.id);
-      let m = this.fireMeshes.get(f.id);
-      if (!m) {
-        m = new THREE.Mesh(
-          new THREE.CylinderGeometry(f.radius, f.radius, 0.35, 18),
-          new THREE.MeshBasicMaterial({ color: '#f97316', transparent: true, opacity: 0.65 })
-        );
-        this.dynamicGroup.add(m);
-        this.fireMeshes.set(f.id, m);
-      }
-      m.position.set(f.x, f.y + 0.18, f.z);
-    }
-    for (const [id, m] of this.fireMeshes.entries()) {
-      if (!seenF.has(id)) { this.dynamicGroup.remove(m); this.fireMeshes.delete(id); }
-    }
+    // Textured CC0 Smoke clouds & Fire zones + active VFX sprites/rings/lights
+    this.vfx.syncSmokeClouds(params.smokeClouds, params.dt, params.time);
+    this.vfx.syncFireZones(params.fireZones, params.dt, params.time);
+    this.vfx.update(params.dt);
 
     // Steel Targets
     for (const st of params.steelTargets) {
