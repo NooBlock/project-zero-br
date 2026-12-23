@@ -14,7 +14,7 @@ import {
 } from './ProceduralTextures';
 import { pbrMaterials, PBRSetName } from './PBRMaterialLibrary';
 import { createLootModel } from './AssetLibrary';
-import { createSoldierRig, SoldierRig } from './CharacterAndWeaponRenderer';
+import { animateSoldierRig, createSoldierRig, SoldierRig } from './CharacterAndWeaponRenderer';
 import { WeatherVisualParams } from '../world/WeatherSystem';
 
 export interface ParticleFX {
@@ -925,6 +925,7 @@ export class WorldRenderer {
       entry.rig.root.visible = d.alive;
       if (d.alive) {
         entry.barFill.scale.x = Math.max(0.01, d.hp / d.maxHp);
+        animateSoldierRig(entry.rig, 'stand', 0, 0, false, false, false, params.dt, 0, null, d.helmetTier, true);
       }
     }
 
